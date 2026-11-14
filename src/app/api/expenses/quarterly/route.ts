@@ -55,6 +55,36 @@ function canRecordNest(user: AppUser, nestId: number) {
   );
 }
 
+function isMissingPlanLineColumn(error: unknown): boolean {
+  const value = error as { message?: unknown; code?: unknown };
+  const message = String(value?.message ?? "").toLowerCase();
+  return (
+    message.includes("plan_line_id") &&
+    (message.includes("column") ||
+      message.includes("schema cache") ||
+      String(value?.code ?? "") === "42703")
+  );
+}
+
+function plannedAmountForLine(line: Record<string, unknown>): number {
+  const planned = Number(line.planned_amount ?? 0);
+  if (Number.isFinite(planned) && planned > 0) return planned;
+  const quantity = Number(line.planned_quantity ?? 0);
+  const unitCost = Number(line.planned_unit_cost ?? 0);
+  return Number.isFinite(quantity * unitCost) ? quantity * unitCost : 0;
+}
+
+function activeExpense(entry: Record<string, unknown>): boolean {
+  return !["rejected", "cancelled"].includes(String(entry.status));
+}
+
+function expenseAmount(entry: Record<string, unknown>): number {
+  const amount = Number(
+    entry.actual_amount ?? entry.amount ?? entry.total_cost ?? 0,
+  );
+  return Number.isFinite(amount) ? amount : 0;
+}
+
 function currencyFor(country: string): string | null {
   const value = country.trim().toUpperCase();
 
@@ -326,6 +356,7 @@ export async function GET(request: Request) {
     let historyEntries: Record<string, unknown>[] = [];
     let historyAllocations: Record<string, unknown>[] = [];
     let historyFuelPlans: Record<string, unknown>[] = [];
+    let planLineLinkAvailable = true;
 
     if (cycleIds.length) {
       const [entriesResult, allocationsResult, fuelResult] = await Promise.all([
@@ -357,6 +388,28 @@ export async function GET(request: Request) {
       historyEntries = (entriesResult.data ?? []) as Record<string, unknown>[];
       historyAllocations = (allocationsResult.data ?? []) as Record<string, unknown>[];
       historyFuelPlans = (fuelResult.data ?? []) as Record<string, unknown>[];
+
+      const expenseLinkResult = await supabase
+        .from("app_expense_entries")
+        .select("expense_id, plan_line_id")
+        .in("cycle_id", cycleIds);
+      if (expenseLinkResult.error) {
+        if (!isMissingPlanLineColumn(expenseLinkResult.error)) {
+          throw new Error(expenseLinkResult.error.message);
+        }
+        planLineLinkAvailable = false;
+      } else {
+        const planLineByExpense = new Map(
+          (expenseLinkResult.data ?? []).map((row) => [
+            String(row.expense_id),
+            row.plan_line_id ? String(row.plan_line_id) : null,
+          ]),
+        );
+        historyEntries = historyEntries.map((entry) => ({
+          ...entry,
+          plan_line_id: planLineByExpense.get(String(entry.expense_id)) ?? null,
+        }));
+      }
     }
 
     const entries = selectedCycle
@@ -487,46 +540,93 @@ export async function GET(request: Request) {
 
       const comparisonIds = (comparisonCycles ?? []).map((row) => row.cycle_id);
       if (comparisonIds.length) {
-        const [comparisonAllocationResult, comparisonEntryResult] =
+        const [comparisonAllocationResult, comparisonPlanResult, comparisonFuelResult] =
           await Promise.all([
             supabase
               .from("app_expense_nest_allocations")
               .select("cycle_id, allocation_amount")
               .in("cycle_id", comparisonIds),
             supabase
-              .from("app_expense_entries")
-              .select("cycle_id, amount, actual_amount, status")
+              .from("app_expense_plan_lines")
+              .select("plan_line_id, cycle_id, nest_id, planned_amount, planned_quantity, planned_unit_cost, expense_type, line_type")
+              .in("cycle_id", comparisonIds),
+            supabase
+              .from("app_expense_fuel_plans")
+              .select("cycle_id, estimated_quarterly_cost, actual_quarterly_cost")
               .in("cycle_id", comparisonIds),
           ]);
 
         if (comparisonAllocationResult.error) {
           throw new Error(comparisonAllocationResult.error.message);
         }
-        if (comparisonEntryResult.error) {
-          throw new Error(comparisonEntryResult.error.message);
+        if (comparisonPlanResult.error) {
+          throw new Error(comparisonPlanResult.error.message);
+        }
+        if (comparisonFuelResult.error) {
+          throw new Error(comparisonFuelResult.error.message);
         }
 
         countryComparison = (comparisonCycles ?? []).map((row) => {
+          const cycleEntries = historyEntries.filter(
+            (entry) => entry.cycle_id === row.cycle_id && activeExpense(entry),
+          );
+          const planLines = (comparisonPlanResult.data ?? []).filter(
+            (line) => line.cycle_id === row.cycle_id,
+          );
           const allocated = (comparisonAllocationResult.data ?? [])
             .filter((item) => item.cycle_id === row.cycle_id)
             .reduce((sum, item) => sum + Number(item.allocation_amount ?? 0), 0);
-
-          const committed = (comparisonEntryResult.data ?? [])
-            .filter(
-              (item) =>
-                item.cycle_id === row.cycle_id && item.status !== "rejected",
-            )
-            .reduce((sum, item) => {
-              const value = Number(item.actual_amount ?? item.amount ?? 0);
-              return sum + value;
-            }, 0);
-
+          const planned = planLines.reduce(
+            (sum, line) => sum + plannedAmountForLine(line as Record<string, unknown>),
+            0,
+          );
+          const linkedAmounts = new Map<string, number>();
+          let unlinkedRecorded = 0;
+          for (const entry of cycleEntries) {
+            const amount = expenseAmount(entry);
+            const lineId = entry.plan_line_id ? String(entry.plan_line_id) : "";
+            if (planLineLinkAvailable && lineId) {
+              linkedAmounts.set(lineId, (linkedAmounts.get(lineId) ?? 0) + amount);
+            } else {
+              unlinkedRecorded += amount;
+            }
+          }
+          const reservedPlan = planLineLinkAvailable
+            ? planLines.reduce((sum, line) => {
+                const lineRecord = line as Record<string, unknown>;
+                const lineId = String(line.plan_line_id ?? "");
+                const isFuelLine =
+                  String(lineRecord.expense_type ?? "").toLowerCase() === "fuel" ||
+                  String(lineRecord.line_type ?? "").toLowerCase().includes("fuel");
+                if (isFuelLine) return sum;
+                return sum + Math.max(
+                  plannedAmountForLine(lineRecord),
+                  linkedAmounts.get(lineId) ?? 0,
+                );
+              }, 0)
+            : 0;
+          const recorded = cycleEntries.reduce(
+            (sum, entry) => sum + expenseAmount(entry),
+            0,
+          );
+          const fuel = (comparisonFuelResult.data ?? [])
+            .filter((item) => item.cycle_id === row.cycle_id)
+            .reduce(
+              (sum, item) =>
+                sum +
+                Number(item.actual_quarterly_cost ?? item.estimated_quarterly_cost ?? 0),
+              0,
+            );
+          const committed = reservedPlan + unlinkedRecorded + fuel;
           const rate = Number(row.fx_rate_to_usd ?? 0);
 
           return {
             country: row.country,
             currencyCode: row.currency_code,
             allocated,
+            planned,
+            recorded,
+            fuel,
             committed,
             remaining: allocated - committed,
             allocatedUsd: rate > 0 ? allocated * rate : null,
@@ -565,6 +665,7 @@ export async function GET(request: Request) {
         fuelAssets: assetResult.data ?? [],
         quotes,
         countryComparison,
+        planLineLinkAvailable,
         permissions: {
           canManageCountry: canManageCountry(user, country),
           canRecordNestIds: nests
@@ -1551,6 +1652,7 @@ export async function POST(request: Request) {
       const nestId = Number(body.nestId);
       const itemId = String(body.itemId ?? "");
       const vendorId = String(body.vendorId ?? "");
+      const planLineId = String(body.planLineId ?? "").trim() || null;
       const quantity = Number(body.quantity);
       const unitCost = Number(body.unitCost);
       const amount = Number(body.amount);
@@ -1588,6 +1690,36 @@ export async function POST(request: Request) {
           { error: "The selected nest is not in this quarter’s country." },
           { status: 400 },
         );
+      }
+
+      if (planLineId) {
+        const { data: planLine, error: planLineError } = await supabase
+          .from("app_expense_plan_lines")
+          .select("plan_line_id, cycle_id, nest_id")
+          .eq("plan_line_id", planLineId)
+          .eq("cycle_id", cycleId)
+          .maybeSingle();
+        if (planLineError) throw new Error(planLineError.message);
+        if (!planLine || Number(planLine.nest_id) !== nestId) {
+          return NextResponse.json(
+            { error: "Choose a plan line for the selected nest and quarter." },
+            { status: 400 },
+          );
+        }
+
+        const { error: linkSchemaError } = await supabase
+          .from("app_expense_entries")
+          .select("plan_line_id")
+          .limit(1);
+        if (linkSchemaError) {
+          if (isMissingPlanLineColumn(linkSchemaError)) {
+            return NextResponse.json(
+              { error: "The plan-to-expense link is not enabled yet. Apply the expense plan link migration first." },
+              { status: 409 },
+            );
+          }
+          throw new Error(linkSchemaError.message);
+        }
       }
 
       const [itemResult, vendorResult, allocationResult] = await Promise.all([
@@ -1633,6 +1765,7 @@ export async function POST(request: Request) {
           nest_id: nestId,
           item_id: itemId,
           vendor_id: vendorId,
+          ...(planLineId ? { plan_line_id: planLineId } : {}),
           item_code_snapshot: itemResult.data.item_code,
           item_name_snapshot: itemResult.data.item_name,
           vendor_name_snapshot: vendorResult.data.vendor_name,
@@ -1814,45 +1947,86 @@ export async function POST(request: Request) {
 
       if (status !== "rejected") {
         const nestId = Number(current.nest_id);
-        const [allocationResult, entriesResult, fuelResult] = await Promise.all([
-          supabase
-            .from("app_expense_nest_allocations")
-            .select("allocation_amount")
-            .eq("cycle_id", cycleId)
-            .eq("nest_id", nestId)
-            .maybeSingle(),
-          supabase
-            .from("app_expense_entries")
-            .select("expense_id, amount, actual_amount, status")
-            .eq("cycle_id", cycleId)
-            .eq("nest_id", nestId),
-          supabase
-            .from("app_expense_fuel_plans")
-            .select("*")
-            .eq("cycle_id", cycleId)
-            .eq("nest_id", nestId),
-        ]);
+        const [allocationResult, entriesResult, fuelResult, planResult] =
+          await Promise.all([
+            supabase
+              .from("app_expense_nest_allocations")
+              .select("allocation_amount")
+              .eq("cycle_id", cycleId)
+              .eq("nest_id", nestId)
+              .maybeSingle(),
+            supabase
+              .from("app_expense_entries")
+              .select("expense_id, amount, actual_amount, status")
+              .eq("cycle_id", cycleId)
+              .eq("nest_id", nestId),
+            supabase
+              .from("app_expense_fuel_plans")
+              .select("*")
+              .eq("cycle_id", cycleId)
+              .eq("nest_id", nestId),
+            supabase
+              .from("app_expense_plan_lines")
+              .select("plan_line_id, planned_amount, planned_quantity, planned_unit_cost, expense_type, line_type")
+              .eq("cycle_id", cycleId)
+              .eq("nest_id", nestId),
+          ]);
 
         if (allocationResult.error) {
           throw new Error(allocationResult.error.message);
         }
         if (entriesResult.error) throw new Error(entriesResult.error.message);
         if (fuelResult.error) throw new Error(fuelResult.error.message);
+        if (planResult.error) throw new Error(planResult.error.message);
 
-        const allocation = Number(
-          allocationResult.data?.allocation_amount ?? 0,
+        const allocation = Number(allocationResult.data?.allocation_amount ?? 0);
+        const expenseLinks = await supabase
+          .from("app_expense_entries")
+          .select("expense_id, plan_line_id")
+          .eq("cycle_id", cycleId)
+          .eq("nest_id", nestId);
+        const linkAvailable = !expenseLinks.error;
+        if (expenseLinks.error && !isMissingPlanLineColumn(expenseLinks.error)) {
+          throw new Error(expenseLinks.error.message);
+        }
+
+        const lineIdByExpense = new Map(
+          (expenseLinks.data ?? []).map((row) => [
+            String(row.expense_id),
+            row.plan_line_id ? String(row.plan_line_id) : null,
+          ]),
         );
-        const otherExpenses = (entriesResult.data ?? [])
-          .filter(
-            (entry) =>
-              entry.expense_id !== expenseId &&
-              !["rejected", "cancelled"].includes(String(entry.status)),
-          )
-          .reduce(
-            (sum, entry) =>
-              sum + Number(entry.actual_amount ?? entry.amount ?? 0),
-            0,
-          );
+        const linkedAmounts = new Map<string, number>();
+        let unlinkedExpenses = 0;
+        for (const entry of entriesResult.data ?? []) {
+          if (!activeExpense(entry)) continue;
+          const lineId = linkAvailable
+            ? lineIdByExpense.get(String(entry.expense_id))
+            : null;
+          const amount =
+            String(entry.expense_id) === expenseId
+              ? parsedActualAmount
+              : expenseAmount(entry);
+          if (lineId) {
+            linkedAmounts.set(lineId, (linkedAmounts.get(lineId) ?? 0) + amount);
+          } else {
+            unlinkedExpenses += amount;
+          }
+        }
+
+        const plannedCommitments = linkAvailable
+          ? (planResult.data ?? []).reduce((sum, line) => {
+              const record = line as Record<string, unknown>;
+              const isFuelLine =
+                String(record.expense_type ?? "").toLowerCase() === "fuel" ||
+                String(record.line_type ?? "").toLowerCase().includes("fuel");
+              if (isFuelLine) return sum;
+              return sum + Math.max(
+                plannedAmountForLine(record),
+                linkedAmounts.get(String(record.plan_line_id)) ?? 0,
+              );
+            }, 0)
+          : 0;
         const fuelForecast = (fuelResult.data ?? []).reduce(
           (sum, plan) =>
             sum +
@@ -1864,17 +2038,14 @@ export async function POST(request: Request) {
             ),
           0,
         );
-        const remainingBeforeThisExpense =
-          allocation - otherExpenses - fuelForecast;
+        const committedAfterReview =
+          plannedCommitments + unlinkedExpenses + fuelForecast;
 
-        if (
-          parsedActualAmount > remainingBeforeThisExpense &&
-          !reviewNote
-        ) {
+        if (committedAfterReview > allocation && !reviewNote) {
           return NextResponse.json(
             {
               error:
-                "This actual cost exceeds the nest’s remaining allocation. Add a review note to approve the overrun.",
+                "This actual cost would put the nest over its remaining allocation. Add a review note to approve the overrun.",
             },
             { status: 409 },
           );

@@ -34,6 +34,7 @@ type WorkspaceData = {
     canManageCountry?: boolean;
     canRecordNestIds?: string[];
   };
+  planLineLinkAvailable?: boolean;
 };
 
 const EMPTY_DATA: WorkspaceData = {
@@ -59,6 +60,7 @@ const EMPTY_DATA: WorkspaceData = {
   quotes: [],
   countryComparison: [],
   permissions: {},
+  planLineLinkAvailable: false,
 };
 
 const tabs: { id: TabName; label: string }[] = [
@@ -86,6 +88,27 @@ function money(value: unknown, currency = "") {
 function numberValue(value: unknown) {
   const result = Number(value ?? 0);
   return Number.isFinite(result) ? result : 0;
+}
+
+function plannedLineAmount(line: Row) {
+  const explicitAmount = numberValue(line.planned_amount);
+  if (explicitAmount > 0) return explicitAmount;
+  return numberValue(line.planned_quantity) * numberValue(line.planned_unit_cost);
+}
+
+function isFuelPlanLine(line: Row) {
+  return (
+    String(line.expense_type ?? "").toLowerCase() === "fuel" ||
+    String(line.line_type ?? "").toLowerCase().includes("fuel")
+  );
+}
+
+function isActiveExpense(entry: Row) {
+  return !["rejected", "cancelled"].includes(String(entry.status));
+}
+
+function expenseLineAmount(entry: Row) {
+  return numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost);
 }
 
 function getCountryValue(item: Row | string) {
@@ -510,33 +533,72 @@ export function QuarterlyExpenseWorkspace({
   const currentAllocations = data.allocations ?? [];
   const currentBudgetLines = data.budgetLines ?? [];
 
+  const currentPlanLines = data.planLines ?? [];
+
   const summary = useMemo(() => {
     const allocated = currentAllocations.reduce(
       (sum, allocation) => sum + numberValue(allocation.allocation_amount),
       0,
     );
+    const activeEntries = cycleEntries.filter(isActiveExpense);
+    const spent = activeEntries.reduce(
+      (sum, entry) => sum + expenseLineAmount(entry),
+      0,
+    );
+    const planned = currentPlanLines.reduce(
+      (sum, line) => sum + plannedLineAmount(line),
+      0,
+    );
 
-    const spent = cycleEntries
-      .filter(
-        (entry) => !["rejected", "cancelled"].includes(String(entry.status)),
-      )
-      .reduce(
-        (sum, entry) =>
-          sum +
-          numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
-        0,
-      );
+    const linkedEntryAmounts = new Map<string, number>();
+    let unlinkedExpenses = 0;
+    for (const entry of activeEntries) {
+      const lineId = data.planLineLinkAvailable && entry.plan_line_id
+        ? String(entry.plan_line_id)
+        : "";
+      const amount = expenseLineAmount(entry);
+      if (lineId) {
+        linkedEntryAmounts.set(
+          lineId,
+          (linkedEntryAmounts.get(lineId) ?? 0) + amount,
+        );
+      } else {
+        unlinkedExpenses += amount;
+      }
+    }
+
+    const plannedCommitments = data.planLineLinkAvailable
+      ? currentPlanLines.reduce((sum, line) => {
+          if (isFuelPlanLine(line)) return sum;
+          const linkedAmount = linkedEntryAmounts.get(String(line.plan_line_id)) ?? 0;
+          return sum + Math.max(plannedLineAmount(line), linkedAmount);
+        }, 0)
+      : 0;
 
     const fuelForecast = (data.fuelPlans ?? []).reduce((sum, plan) => {
       const actual = plan.actual_quarterly_cost;
-      const forecast = plan.quarterly_cost ?? plan.estimated_quarterly_cost;
+      const forecast = plan.estimated_quarterly_cost;
       return sum + numberValue(actual ?? forecast);
     }, 0);
+    const committed = plannedCommitments + unlinkedExpenses + fuelForecast;
+    const remaining = allocated - committed;
 
-    const remaining = allocated - spent - fuelForecast;
-
-    return { allocated, spent, fuelForecast, remaining };
-  }, [currentAllocations, cycleEntries, data.fuelPlans]);
+    return {
+      allocated,
+      planned,
+      plannedCommitments,
+      spent,
+      fuelForecast,
+      committed,
+      remaining,
+    };
+  }, [
+    currentAllocations,
+    currentPlanLines,
+    cycleEntries,
+    data.fuelPlans,
+    data.planLineLinkAvailable,
+  ]);
 
   const entriesByGroup = useMemo(() => {
     const groups = new Map<string, number>();
@@ -560,54 +622,72 @@ export function QuarterlyExpenseWorkspace({
   }, [cycleEntries]);
 
   type BudgetVarianceRow = Row & {
+    planned: number;
     spent: number;
+    commitment: number;
     variance: number;
   };
 
   const budgetVarianceRows = useMemo<BudgetVarianceRow[]>(() => {
     return currentBudgetLines.map((line): BudgetVarianceRow => {
-      const spent = cycleEntries
-        .filter((entry) => {
-          if (
-            line.nest_id !== null &&
-            line.nest_id !== undefined &&
-            String(line.nest_id) !== String(entry.nest_id)
-          ) {
-            return false;
-          }
-          if (line.gl_code && entry.gl_code) {
-            return String(line.gl_code) === String(entry.gl_code);
-          }
+      const matchesLine = (candidate: Row) => {
+        if (
+          line.nest_id !== null &&
+          line.nest_id !== undefined &&
+          String(line.nest_id) !== String(candidate.nest_id)
+        ) {
+          return false;
+        }
+        if (line.gl_code && candidate.gl_code) {
+          return String(line.gl_code) === String(candidate.gl_code);
+        }
+        const lineGroup = line.summary_group || line.category;
+        const candidateGroup = candidate.summary_group || candidate.category;
+        return Boolean(lineGroup && candidateGroup && lineGroup === candidateGroup);
+      };
 
-          const lineGroup = line.summary_group || line.category;
-          const entryGroup = entry.summary_group || entry.category;
-
-          return Boolean(
-            lineGroup && entryGroup && lineGroup === entryGroup,
-          );
-        })
-        .filter(
-          (entry) =>
-            !["rejected", "cancelled"].includes(String(entry.status)),
-        )
-        .reduce(
-          (sum, entry) =>
-            sum +
-            numberValue(
-              entry.actual_amount ?? entry.amount ?? entry.total_cost,
-            ),
+      const matchedPlanLines = currentPlanLines.filter(matchesLine);
+      const matchedEntries = cycleEntries.filter(
+        (entry) => matchesLine(entry) && isActiveExpense(entry),
+      );
+      const planned = matchedPlanLines.reduce(
+        (sum, planLine) => sum + plannedLineAmount(planLine),
+        0,
+      );
+      const spent = matchedEntries.reduce(
+        (sum, entry) => sum + expenseLineAmount(entry),
+        0,
+      );
+      let commitment = Math.max(planned, spent);
+      if (data.planLineLinkAvailable) {
+        const matchedPlanIds = new Set(matchedPlanLines.map((planLine) => String(planLine.plan_line_id)));
+        const actualByPlanLine = new Map<string, number>();
+        let unlinkedSpent = 0;
+        for (const entry of matchedEntries) {
+          const planLineId = entry.plan_line_id ? String(entry.plan_line_id) : "";
+          const amount = expenseLineAmount(entry);
+          if (planLineId && matchedPlanIds.has(planLineId)) {
+            actualByPlanLine.set(planLineId, (actualByPlanLine.get(planLineId) ?? 0) + amount);
+          } else {
+            unlinkedSpent += amount;
+          }
+        }
+        commitment = matchedPlanLines.reduce(
+          (sum, planLine) => sum + Math.max(plannedLineAmount(planLine), actualByPlanLine.get(String(planLine.plan_line_id)) ?? 0),
           0,
-        );
-
+        ) + unlinkedSpent;
+      }
       const budget = numberValue(line.budget_amount);
 
       return {
         ...line,
+        planned,
         spent,
-        variance: budget - spent,
+        commitment,
+        variance: budget - commitment,
       };
     });
-  }, [currentBudgetLines, cycleEntries]);
+  }, [currentBudgetLines, currentPlanLines, cycleEntries]);
 
   function nestName(nestId: unknown) {
     const nest = data.nests.find(
@@ -633,18 +713,43 @@ export function QuarterlyExpenseWorkspace({
   }
 
   function activityCostForNest(nestId: unknown) {
-    return cycleEntries
-      .filter(
-        (entry) =>
-          String(entry.nest_id) === String(nestId) &&
-          !["rejected", "cancelled"].includes(String(entry.status)),
-      )
-      .reduce(
-        (sum, entry) =>
-          sum +
-          numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
-        0,
-      );
+    const activeEntries = cycleEntries.filter(
+      (entry) =>
+        String(entry.nest_id) === String(nestId) && isActiveExpense(entry),
+    );
+    if (!data.planLineLinkAvailable) {
+      return activeEntries.reduce((sum, entry) => sum + expenseLineAmount(entry), 0);
+    }
+
+    const nestPlanLines = currentPlanLines.filter(
+      (line) =>
+        String(line.nest_id) === String(nestId) && !isFuelPlanLine(line),
+    );
+    const planLineIds = new Set(
+      nestPlanLines.map((line) => String(line.plan_line_id)),
+    );
+    const linked = new Map<string, number>();
+    let unlinked = 0;
+    for (const entry of activeEntries) {
+      const lineId = entry.plan_line_id ? String(entry.plan_line_id) : "";
+      const amount = expenseLineAmount(entry);
+      if (lineId && planLineIds.has(lineId)) {
+        linked.set(lineId, (linked.get(lineId) ?? 0) + amount);
+      } else {
+        unlinked += amount;
+      }
+    }
+
+    const plannedCommitment = nestPlanLines.reduce(
+      (sum, line) =>
+        sum +
+        Math.max(
+          plannedLineAmount(line),
+          linked.get(String(line.plan_line_id)) ?? 0,
+        ),
+      0,
+    );
+    return plannedCommitment + unlinked;
   }
 
   const previewQuantity = Number(expenseDraft.quantity || 0);
@@ -1137,12 +1242,20 @@ return (
 
     {activeTab === "overview" && (
       <div className="space-y-7">
-        <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+        <section className="grid gap-4 sm:grid-cols-2 xl:grid-cols-5">
           <Card
             title="Nest allocations"
             value={money(summary.allocated, currency)}
             detail="Total allocated across the selected quarter"
             accent="violet"
+          />
+          <Card
+            title="Planned requests"
+            value={money(summary.planned, currency)}
+            detail={data.planLineLinkAvailable
+              ? "Plan totals reserved against nest allocations"
+              : "Planning totals shown; reservation activates after the database update"}
+            accent="blue"
           />
           <Card
             title="Recorded expenses"
@@ -1157,12 +1270,19 @@ return (
             accent="amber"
           />
           <Card
-            title="Unallocated balance"
+            title="Remaining after commitments"
             value={money(summary.remaining, currency)}
-            detail="Allocations less expenses and fuel plan"
+            detail={data.planLineLinkAvailable
+              ? "Plan requests, expenses, and fuel against allocation"
+              : "Expenses and fuel against allocation"}
             accent={summary.remaining < 0 ? "amber" : "emerald"}
           />
         </section>
+        {!data.planLineLinkAvailable && (
+          <p className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+            Plan lines are visible, but they will not reserve allocation until the expense plan link migration is applied. This keeps the balance from double-counting unlinked entries during rollout.
+          </p>
+        )}
 
         {canManage && (
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
@@ -1339,7 +1459,7 @@ return (
                     <tr>
                       <Th>Nest</Th>
                       <Th>Allocated</Th>
-                      <Th>Recorded</Th>
+                      <Th>Plan and expenses</Th>
                       <Th>Fuel</Th>
                       <Th>Available</Th>
                     </tr>
@@ -1394,7 +1514,7 @@ return (
               <SectionHeading
                 eyebrow="Country comparison"
                 title="Compare country allocations"
-                description="USD comparison uses each quarter’s stored FX rate. Check the source currency before making budget decisions."
+                description="Compare each country’s allocation against plan commitments, recorded expenses, and fuel. USD values use the quarter’s stored FX rate."
               />
 
               {data.countryComparison.length ? (
@@ -1405,10 +1525,13 @@ return (
                         <Th>Country</Th>
                         <Th>Currency</Th>
                         <Th>Allocated</Th>
+                        <Th>Planned</Th>
                         <Th>Recorded</Th>
+                        <Th>Fuel</Th>
+                        <Th>Committed</Th>
                         <Th>Remaining</Th>
                         <Th>Allocated USD</Th>
-                        <Th>Recorded USD</Th>
+                        <Th>Committed USD</Th>
                       </tr>
                     </thead>
                     <tbody>
@@ -1419,6 +1542,9 @@ return (
                           </Td>
                           <Td>{text(row.currencyCode || row.currency_code)}</Td>
                           <Td>{money(row.allocated, row.currencyCode)}</Td>
+                          <Td>{money(row.planned, row.currencyCode)}</Td>
+                          <Td>{money(row.recorded, row.currencyCode)}</Td>
+                          <Td>{money(row.fuel, row.currencyCode)}</Td>
                           <Td>{money(row.committed, row.currencyCode)}</Td>
                           <Td>{money(row.remaining, row.currencyCode)}</Td>
                           <Td>{money(row.allocatedUsd, "USD")}</Td>
@@ -1776,6 +1902,7 @@ return (
 
                   return {
                     nest_id: values.get("nest_id"),
+                    planLineId: values.get("plan_line_id") || null,
                     item_id: itemId || null,
                     item_code: item?.item_code || values.get("item_code"),
                     description:
@@ -1841,6 +1968,32 @@ return (
                       </option>
                     );
                   })}
+                </select>
+              </Field>
+
+              <Field
+                label="Related quarter plan line"
+                hint={data.planLineLinkAvailable
+                  ? "Link this entry to its plan row. Its amount replaces that row's reserve instead of being counted twice."
+                  : "Apply the expense plan link migration to connect this entry to a plan row."}
+              >
+                <select
+                  className={selectClass}
+                  name="plan_line_id"
+                  defaultValue=""
+                  disabled={!data.planLineLinkAvailable}
+                >
+                  <option value="">No linked plan line</option>
+                  {currentPlanLines
+                    .filter((line) => line.nest_id && String(line.nest_id) === expenseDraft.nestId)
+                    .map((line, index) => (
+                      <option
+                        key={`expense-plan-line-${String(line.plan_line_id)}-${index}`}
+                        value={String(line.plan_line_id)}
+                      >
+                        {text(line.gl_code)} · {text(line.description)}
+                      </option>
+                    ))}
                 </select>
               </Field>
 
@@ -2472,8 +2625,8 @@ return (
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
           <SectionHeading
             eyebrow="Budget tracking"
-            title="Budget versus recorded expenses"
-            description="Variance is budget amount minus matching expense entries, grouped by GL code or summary group."
+            title="Budget, plan, and recorded expenses"
+            description="Variance is budget minus the greater of planned or recorded amounts for each GL code or summary group, so the same line is not counted twice."
           />
 
           {budgetVarianceRows.length ? (
@@ -2485,8 +2638,9 @@ return (
                     <Th>Department / Team</Th>
                     <Th>GL / Category</Th>
                     <Th>Budget</Th>
+                    <Th>Planned</Th>
                     <Th>Recorded</Th>
-                    <Th>Variance</Th>
+                    <Th>Available</Th>
                     <Th>Blanket PO</Th>
                   </tr>
                 </thead>
@@ -2514,6 +2668,7 @@ return (
                         </p>
                       </Td>
                       <Td>{money(line.budget_amount, currency)}</Td>
+                      <Td>{money(line.planned, currency)}</Td>
                       <Td>{money(line.spent, currency)}</Td>
                       <Td
                         className={
@@ -2931,6 +3086,59 @@ return (
         )}
 
         <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+        {data.historyFuelPlans.some(
+          (plan) => String(plan.cycle_id) !== String(selectedCycle?.cycle_id),
+        ) && (
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <SectionHeading
+              eyebrow="Fuel history"
+              title="Compare prior quarter fuel requests"
+              description="Review forecast and actual usage by vehicle or generator alongside the current quarter."
+            />
+            <TableWrap>
+              <table className="min-w-full border-collapse">
+                <thead>
+                  <tr>
+                    <Th>Quarter</Th>
+                    <Th>Nest</Th>
+                    <Th>Asset</Th>
+                    <Th>Forecast litres</Th>
+                    <Th>Forecast cost</Th>
+                    <Th>Actual litres</Th>
+                    <Th>Actual cost</Th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {data.historyFuelPlans
+                    .filter((plan) => String(plan.cycle_id) !== String(selectedCycle?.cycle_id))
+                    .map((plan, index) => {
+                      const cycle = data.cycles.find(
+                        (item) => String(item.cycle_id) === String(plan.cycle_id),
+                      );
+                      const asset = data.fuelAssets.find(
+                        (item) => String(item.asset_id) === String(plan.asset_id),
+                      );
+                      return (
+                        <tr key={`fuel-history-${String(plan.fuel_plan_id ?? plan.cycle_id)}-${index}`}>
+                          <Td>{cycle ? `Q${cycle.quarter} ${cycle.fiscal_year}` : text(plan.cycle_id)}</Td>
+                          <Td>{nestName(plan.nest_id)}</Td>
+                          <Td className="font-semibold text-slate-900">
+                            {text(asset?.identifier, text(plan.asset_id, "Fuel asset"))}
+                            {asset?.model ? <p className="text-xs font-normal text-slate-500">{asset.model}</p> : null}
+                          </Td>
+                          <Td>{numberValue(plan.estimated_quarterly_litres).toLocaleString()}</Td>
+                          <Td>{money(plan.estimated_quarterly_cost, currency)}</Td>
+                          <Td>{plan.actual_quarterly_litres == null ? "—" : numberValue(plan.actual_quarterly_litres).toLocaleString()}</Td>
+                          <Td>{plan.actual_quarterly_cost == null ? "—" : money(plan.actual_quarterly_cost, currency)}</Td>
+                        </tr>
+                      );
+                    })}
+                </tbody>
+              </table>
+            </TableWrap>
+          </section>
+        )}
+
           <SectionHeading
             eyebrow="Country assets"
             title="Fuel assets"
