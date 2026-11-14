@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { createClient } from "@/lib/supabase/client";
@@ -94,7 +94,7 @@ function PageBackground() {
 
 export default function SetPasswordPage() {
   const router = useRouter();
-  const supabase = useMemo(() => createClient(), []);
+  const supabaseRef = useRef<ReturnType<typeof createClient> | null>(null);
 
   const [isCheckingSession, setIsCheckingSession] = useState(true);
   const [hasSession, setHasSession] = useState(false);
@@ -111,12 +111,23 @@ export default function SetPasswordPage() {
     let mounted = true;
 
     async function checkSession() {
-      const { data, error } = await supabase.auth.getUser();
+      try {
+        const supabase = createClient();
+        const { data, error } = await supabase.auth.getUser();
 
-      if (!mounted) return;
+        if (!mounted) return;
 
-      setHasSession(!error && Boolean(data.user));
-      setIsCheckingSession(false);
+        supabaseRef.current = supabase;
+        setHasSession(!error && Boolean(data.user));
+      } catch {
+        if (!mounted) return;
+        setHasSession(false);
+        setErrorMessage(
+          "Password updates are not configured. Please contact your administrator.",
+        );
+      } finally {
+        if (mounted) setIsCheckingSession(false);
+      }
     }
 
     void checkSession();
@@ -124,7 +135,7 @@ export default function SetPasswordPage() {
     return () => {
       mounted = false;
     };
-  }, [supabase]);
+  }, []);
 
   async function handleSubmit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -146,6 +157,14 @@ export default function SetPasswordPage() {
 
     if (password !== confirmPassword) {
       setErrorMessage("The passwords do not match.");
+      return;
+    }
+
+    const supabase = supabaseRef.current;
+    if (!supabase) {
+      setErrorMessage(
+        "Password updates are not configured. Please contact your administrator.",
+      );
       return;
     }
 
