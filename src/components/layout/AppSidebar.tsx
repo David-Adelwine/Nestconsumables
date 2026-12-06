@@ -10,6 +10,7 @@ type NavigationIconName =
   | "expenses"
   | "lead"
   | "procurement"
+  | "requisitions"
   | "quartermaster";
 
 const navigationItems: {
@@ -43,9 +44,19 @@ const navigationItems: {
     icon: "procurement",
   },
   {
+    label: "Automatic requisitions",
+    href: "/procurement/automatic-requisitions",
+    icon: "requisitions",
+  },
+  {
     label: "Quartermaster",
     href: "/quartermaster/dashboard",
     icon: "quartermaster",
+  },
+  {
+    label: "Nest requisitions",
+    href: "/quartermaster/requisitions",
+    icon: "requisitions",
   },
 ];
 
@@ -84,6 +95,12 @@ function NavigationIcon({ name }: { name: NavigationIconName }) {
         <path d="M4 5.5 3 3.5H1.5" />
         <circle cx="9" cy="19" r="1.25" />
         <circle cx="16" cy="19" r="1.25" />
+      </>
+    ),
+    requisitions: (
+      <>
+        <path d="M6 3.5h8l4 4v13H6z" />
+        <path d="M14 3.5v4h4M9 12h6M9 16h6" />
       </>
     ),
     quartermaster: (
