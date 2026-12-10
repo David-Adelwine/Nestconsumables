@@ -316,6 +316,8 @@ export async function GET(request: Request) {
               .filter((nest) => canRecordNest(user, nest.nest_id))
               .map((nest) => String(nest.nest_id)),
           },
+          allocationBuckets: [],
+          monthlyAllocations: [],
         },
         { headers: { "Cache-Control": "no-store" } },
       );
@@ -332,7 +334,7 @@ export async function GET(request: Request) {
         supabase
           .from("app_expense_entries")
           .select(
-            "expense_id, cycle_id, nest_id, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note",
+            "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note",
           )
           .in("cycle_id", cycleIds)
           .order("created_at", { ascending: false }),
@@ -368,6 +370,26 @@ export async function GET(request: Request) {
     const fuelPlans = selectedCycle
       ? historyFuelPlans.filter((row) => row.cycle_id === selectedCycle.cycle_id)
       : [];
+
+    const { data: allocationBucketRows, error: allocationBucketError } = selectedCycle
+      ? await supabase
+          .from("app_expense_allocation_buckets")
+          .select("allocation_id, cycle_id, nest_id, allocation_key, allocation_name, allocation_type, notes")
+          .eq("cycle_id", selectedCycle.cycle_id)
+          .order("nest_id")
+          .order("allocation_name")
+      : { data: [], error: null };
+    if (allocationBucketError) throw new Error(allocationBucketError.message);
+
+    const allocationIds = (allocationBucketRows ?? []).map((row) => row.allocation_id);
+    const { data: monthlyAllocationRows, error: monthlyAllocationError } = allocationIds.length
+      ? await supabase
+          .from("app_expense_allocation_months")
+          .select("monthly_allocation_id, allocation_id, month_start, allocated_amount")
+          .in("allocation_id", allocationIds)
+          .order("month_start")
+      : { data: [], error: null };
+    if (monthlyAllocationError) throw new Error(monthlyAllocationError.message);
 
     const [
       itemResult,
@@ -551,6 +573,8 @@ export async function GET(request: Request) {
         cycles: cycleRows ?? [],
         selectedCycle,
         allocations,
+        allocationBuckets: allocationBucketRows ?? [],
+        monthlyAllocations: monthlyAllocationRows ?? [],
         budgetLines: budgetResult.data ?? [],
         planLines: planLineResult.data ?? [],
         planLineQuotes,
@@ -773,6 +797,76 @@ export async function POST(request: Request) {
           .select("allocation_id");
         if (allocationError) throw new Error(allocationError.message);
         starterCounts.allocations = allocationRows?.length ?? 0;
+
+        const defaultBuckets = countryNests.flatMap((nest) => [
+          {
+            cycle_id: createdCycleId,
+            nest_id: nest.nest_id,
+            allocation_key: "general",
+            allocation_name: "General / unassigned",
+            allocation_type: "general",
+            created_by: user.userId,
+            updated_by: user.userId,
+            updated_at: now,
+          },
+          {
+            cycle_id: createdCycleId,
+            nest_id: nest.nest_id,
+            allocation_key: "fuel_generator",
+            allocation_name: "Fuel · Genset",
+            allocation_type: "fuel_generator",
+            created_by: user.userId,
+            updated_by: user.userId,
+            updated_at: now,
+          },
+          {
+            cycle_id: createdCycleId,
+            nest_id: nest.nest_id,
+            allocation_key: "fuel_vehicle",
+            allocation_name: "Fuel · Vehicle",
+            allocation_type: "fuel_vehicle",
+            created_by: user.userId,
+            updated_by: user.userId,
+            updated_at: now,
+          },
+        ]);
+        const { error: allocationBucketSeedError } = await supabase
+          .from("app_expense_allocation_buckets")
+          .upsert(defaultBuckets, {
+            onConflict: "cycle_id,nest_id,allocation_key",
+            ignoreDuplicates: true,
+          });
+        if (allocationBucketSeedError) throw new Error(allocationBucketSeedError.message);
+
+        const { data: seededBuckets, error: seededBucketReadError } = await supabase
+          .from("app_expense_allocation_buckets")
+          .select("allocation_id, nest_id")
+          .eq("cycle_id", createdCycleId);
+        if (seededBucketReadError) throw new Error(seededBucketReadError.message);
+
+        const firstMonthNumber = (quarter - 1) * 3 + 1;
+        const monthStarts = [0, 1, 2].map((offset) =>
+          new Date(Date.UTC(fiscalYear, firstMonthNumber - 1 + offset, 1))
+            .toISOString()
+            .slice(0, 10),
+        );
+        const monthlyRows = (seededBuckets ?? []).flatMap((bucket) =>
+          monthStarts.map((monthStart) => ({
+            allocation_id: bucket.allocation_id,
+            month_start: monthStart,
+            allocated_amount: 0,
+            updated_at: now,
+          })),
+        );
+        if (monthlyRows.length) {
+          const { error: monthlySeedError } = await supabase
+            .from("app_expense_allocation_months")
+            .upsert(monthlyRows, {
+              onConflict: "allocation_id,month_start",
+              ignoreDuplicates: true,
+            });
+          if (monthlySeedError) throw new Error(monthlySeedError.message);
+        }
       }
 
       const { data: existingPlanLines, error: existingPlansError } = await supabase
@@ -1109,6 +1203,8 @@ export async function POST(request: Request) {
       "save_fx_rate",
       "save_allocation",
       "save_allocations",
+      "save_allocation_bucket",
+      "delete_allocation_bucket",
       "save_budget_line",
       "save_plan_line",
       "delete_plan_line",
@@ -1205,116 +1301,171 @@ export async function POST(request: Request) {
       return NextResponse.json({ cycleId, fxRateToUsd: rate });
     }
 
-    if (action === "save_allocations") {
-      const values = Array.isArray(body.allocations)
-        ? body.allocations as Array<Record<string, unknown>>
-        : [];
-      if (!manager || cycle.status !== "open" || values.length === 0) {
+    if (action === "save_allocation_bucket") {
+      if (!manager || cycle.status !== "open") {
         return NextResponse.json(
-          { error: "An open quarter and country planning access are required to save allocations." },
+          { error: "Only a country planner can edit allocation buckets in an open quarter." },
           { status: 403 },
         );
       }
 
-      const rows = values.map((value) => ({
-        nest_id: Number(value.nestId),
-        allocation_amount: Number(value.allocatedAmount),
-      }));
-      if (rows.some((row) =>
-        !Number.isSafeInteger(row.nest_id) ||
-        row.nest_id <= 0 ||
-        !Number.isFinite(row.allocation_amount) ||
-        row.allocation_amount < 0
-      )) {
-        return NextResponse.json({ error: "Enter valid allocation amounts." }, { status: 400 });
-      }
-
-      const { data: validNests, error: nestsError } = await supabase
-        .from("company_nests")
-        .select("nest_id, country")
-        .eq("is_production_nest", true)
-        .in("nest_id", rows.map((row) => row.nest_id));
-      if (nestsError) throw new Error(nestsError.message);
-      const validIds = new Set(
-        (validNests ?? [])
-          .filter((nest) => nest.country?.toLowerCase() === cycle.country.toLowerCase())
-          .map((nest) => Number(nest.nest_id)),
-      );
-      if (rows.some((row) => !validIds.has(row.nest_id))) {
-        return NextResponse.json({ error: "Every allocation must use a production nest in this country." }, { status: 400 });
-      }
-
-      const { error } = await supabase
-        .from("app_expense_nest_allocations")
-        .upsert(
-          rows.map((row) => ({
-            cycle_id: cycleId,
-            nest_id: row.nest_id,
-            allocation_amount: row.allocation_amount,
-            created_by: user.userId,
-            updated_by: user.userId,
-            updated_at: now,
-          })),
-          { onConflict: "cycle_id,nest_id" },
-        );
-      if (error) throw new Error(error.message);
-      return NextResponse.json({ cycleId, saved: rows.length });
-    }
-
-    if (action === "save_allocation") {
       const nestId = Number(body.nestId);
-      const allocationAmount = Number(body.allocationAmount);
+      const allocationId = String(body.allocationId ?? "").trim() || null;
+      const allocationName = String(body.allocationName ?? "").trim();
+      const allocationType = String(body.allocationType ?? "custom");
+      const allocationKey = String(body.allocationKey ?? "").trim().toLowerCase();
+      const allowedTypes = new Set(["general", "fuel_vehicle", "fuel_generator", "custom"]);
+      const months = Array.isArray(body.months)
+        ? body.months as Array<Record<string, unknown>>
+        : [];
 
       if (
-        !manager ||
-        cycle.status !== "open" ||
         !Number.isSafeInteger(nestId) ||
         nestId <= 0 ||
-        !Number.isFinite(allocationAmount) ||
-        allocationAmount < 0
+        !allocationName ||
+        !allowedTypes.has(allocationType) ||
+        !/^[a-z][a-z0-9_]{1,59}$/.test(allocationKey) ||
+        months.length !== 3
       ) {
-        return NextResponse.json(
-          { error: "Enter a valid nest allocation." },
-          { status: 400 },
-        );
+        return NextResponse.json({ error: "Enter a name and valid monthly allocations for this category." }, { status: 400 });
+      }
+      if (
+        (allocationType === "general" && allocationKey !== "general") ||
+        (allocationType === "fuel_vehicle" && allocationKey !== "fuel_vehicle") ||
+        (allocationType === "fuel_generator" && allocationKey !== "fuel_generator")
+      ) {
+        return NextResponse.json({ error: "The allocation key does not match its category." }, { status: 400 });
       }
 
       const { data: nest, error: nestError } = await supabase
         .from("company_nests")
-        .select("nest_id, country")
+        .select("nest_id, country, is_production_nest")
         .eq("nest_id", nestId)
-        .eq("is_production_nest", true)
         .maybeSingle();
-
       if (nestError) throw new Error(nestError.message);
-      if (!nest || nest.country?.toLowerCase() !== cycle.country.toLowerCase()) {
-        return NextResponse.json(
-          { error: "Choose a production nest in this country." },
-          { status: 400 },
-        );
+      if (!nest?.is_production_nest || nest.country?.toLowerCase() !== cycle.country.toLowerCase()) {
+        return NextResponse.json({ error: "Choose a production nest in this quarter’s country." }, { status: 400 });
       }
 
-      const { data, error } = await supabase
-        .from("app_expense_nest_allocations")
-        .upsert(
-          {
-            cycle_id: cycleId,
-            nest_id: nestId,
-            allocation_amount: allocationAmount,
-            notes: String(body.notes ?? "").trim() || null,
-            created_by: user.userId,
-            updated_by: user.userId,
-            updated_at: now,
-          },
-          { onConflict: "cycle_id,nest_id" },
-        )
-        .select(
-          "allocation_id, cycle_id, nest_id, allocation_amount, notes, updated_at",
-        )
-        .single();
+      if (allocationId) {
+        const { data: existingBucket, error: existingBucketError } = await supabase
+          .from("app_expense_allocation_buckets")
+          .select("allocation_id, nest_id, allocation_key, allocation_type")
+          .eq("allocation_id", allocationId)
+          .eq("cycle_id", cycleId)
+          .maybeSingle();
+        if (existingBucketError) throw new Error(existingBucketError.message);
+        if (!existingBucket || Number(existingBucket.nest_id) !== nestId) {
+          return NextResponse.json({ error: "Allocation category not found for this nest." }, { status: 404 });
+        }
+        if (existingBucket.allocation_type !== "custom" && existingBucket.allocation_key !== allocationKey) {
+          return NextResponse.json({ error: "Default allocation categories cannot be renamed to another category." }, { status: 400 });
+        }
+      }
 
-      if (error) throw new Error(error.message);
-      return NextResponse.json({ allocation: data });
+      const firstMonth = (Number(cycle.quarter) - 1) * 3 + 1;
+      const allowedMonthStarts = [0, 1, 2].map((offset) =>
+        new Date(Date.UTC(Number(cycle.fiscal_year), firstMonth - 1 + offset, 1))
+          .toISOString()
+          .slice(0, 10),
+      );
+      const validatedMonths = months.map((month) => ({
+        month_start: String(month.monthStart ?? ""),
+        allocated_amount: Number(month.allocatedAmount),
+      }));
+      if (
+        validatedMonths.some((month) =>
+          !allowedMonthStarts.includes(month.month_start) ||
+          !Number.isFinite(month.allocated_amount) ||
+          month.allocated_amount < 0 ||
+          Math.round(month.allocated_amount * 100) !== month.allocated_amount * 100
+        ) || new Set(validatedMonths.map((month) => month.month_start)).size !== 3
+      ) {
+        return NextResponse.json({ error: "Enter a non-negative amount for each of the quarter’s three months." }, { status: 400 });
+      }
+
+      const bucketPayload = {
+        ...(allocationId ? { allocation_id: allocationId } : {}),
+        cycle_id: cycleId,
+        nest_id: nestId,
+        allocation_key: allocationKey,
+        allocation_name: allocationName,
+        allocation_type: allocationType,
+        updated_by: user.userId,
+        updated_at: now,
+        ...(!allocationId ? { created_by: user.userId } : {}),
+      };
+      const { data: savedBucket, error: saveBucketError } = await supabase
+        .from("app_expense_allocation_buckets")
+        .upsert(bucketPayload, { onConflict: "cycle_id,nest_id,allocation_key" })
+        .select("allocation_id, cycle_id, nest_id, allocation_key, allocation_name, allocation_type, notes")
+        .single();
+      if (saveBucketError) throw new Error(saveBucketError.message);
+
+      const { error: saveMonthsError } = await supabase
+        .from("app_expense_allocation_months")
+        .upsert(
+          validatedMonths.map((month) => ({
+            allocation_id: savedBucket.allocation_id,
+            ...month,
+            updated_at: now,
+          })),
+          { onConflict: "allocation_id,month_start" },
+        );
+      if (saveMonthsError) throw new Error(saveMonthsError.message);
+
+      const { data: totalAllocation, error: totalAllocationError } = await supabase.rpc(
+        "app_refresh_nest_quarter_allocation",
+        { p_cycle_id: cycleId, p_nest_id: nestId },
+      );
+      if (totalAllocationError) throw new Error(totalAllocationError.message);
+
+      return NextResponse.json({ allocationBucket: savedBucket, totalAllocation });
+    }
+
+    if (action === "delete_allocation_bucket") {
+      if (!manager || cycle.status !== "open") {
+        return NextResponse.json(
+          { error: "Only a country planner can remove allocation categories in an open quarter." },
+          { status: 403 },
+        );
+      }
+      const allocationId = String(body.allocationId ?? "").trim();
+      if (!allocationId) return NextResponse.json({ error: "Select an allocation category." }, { status: 400 });
+
+      const { data: bucket, error: bucketError } = await supabase
+        .from("app_expense_allocation_buckets")
+        .select("allocation_id, nest_id, allocation_type")
+        .eq("allocation_id", allocationId)
+        .eq("cycle_id", cycleId)
+        .maybeSingle();
+      if (bucketError) throw new Error(bucketError.message);
+      if (!bucket) return NextResponse.json({ error: "Allocation category not found." }, { status: 404 });
+      if (bucket.allocation_type !== "custom") {
+        return NextResponse.json({ error: "Default categories cannot be removed." }, { status: 400 });
+      }
+
+      const { count, error: usageError } = await supabase
+        .from("app_expense_entries")
+        .select("expense_id", { count: "exact", head: true })
+        .eq("allocation_id", allocationId);
+      if (usageError) throw new Error(usageError.message);
+      if ((count ?? 0) > 0) {
+        return NextResponse.json({ error: "This category has expense entries and cannot be removed." }, { status: 409 });
+      }
+
+      const { error: deleteError } = await supabase
+        .from("app_expense_allocation_buckets")
+        .delete()
+        .eq("allocation_id", allocationId);
+      if (deleteError) throw new Error(deleteError.message);
+
+      const { data: totalAllocation, error: totalAllocationError } = await supabase.rpc(
+        "app_refresh_nest_quarter_allocation",
+        { p_cycle_id: cycleId, p_nest_id: Number(bucket.nest_id) },
+      );
+      if (totalAllocationError) throw new Error(totalAllocationError.message);
+      return NextResponse.json({ deleted: true, totalAllocation });
     }
 
     if (action === "save_plan_line") {
@@ -1551,6 +1702,9 @@ export async function POST(request: Request) {
       const nestId = Number(body.nestId);
       const itemId = String(body.itemId ?? "");
       const vendorId = String(body.vendorId ?? "");
+      const allocationId = String(body.allocationId ?? "");
+      const fuelAssetId = String(body.fuelAssetId ?? "").trim() || null;
+      const expenseDate = String(body.expenseDate ?? "").slice(0, 10);
       const quantity = Number(body.quantity);
       const unitCost = Number(body.unitCost);
       const amount = Number(body.amount);
@@ -1561,6 +1715,8 @@ export async function POST(request: Request) {
         !canRecordNest(user, nestId) ||
         !itemId ||
         !vendorId ||
+        !allocationId ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(expenseDate) ||
         !Number.isFinite(quantity) ||
         quantity <= 0 ||
         !Number.isFinite(unitCost) ||
@@ -1590,7 +1746,49 @@ export async function POST(request: Request) {
         );
       }
 
-      const [itemResult, vendorResult, allocationResult] = await Promise.all([
+      const quarterStartMonth = (Number(cycle.quarter) - 1) * 3 + 1;
+      const firstDay = new Date(Date.UTC(Number(cycle.fiscal_year), quarterStartMonth - 1, 1));
+      const endDay = new Date(Date.UTC(Number(cycle.fiscal_year), quarterStartMonth + 2, 0));
+      const dateObj = new Date(`${expenseDate}T00:00:00.000Z`);
+      if (Number.isNaN(dateObj.getTime()) || dateObj < firstDay || dateObj > endDay) {
+        return NextResponse.json({ error: "Choose an expense date within this quarter." }, { status: 400 });
+      }
+
+      const { data: allocationBucket, error: allocationBucketError } = await supabase
+        .from("app_expense_allocation_buckets")
+        .select("allocation_id, nest_id, allocation_type, allocation_name")
+        .eq("allocation_id", allocationId)
+        .eq("cycle_id", cycleId)
+        .maybeSingle();
+      if (allocationBucketError) throw new Error(allocationBucketError.message);
+      if (!allocationBucket || Number(allocationBucket.nest_id) !== nestId) {
+        return NextResponse.json({ error: "Choose a budget allocation belonging to this nest." }, { status: 400 });
+      }
+
+      let fuelAsset: Record<string, unknown> | null = null;
+      if (["fuel_vehicle", "fuel_generator"].includes(String(allocationBucket.allocation_type))) {
+        const expectedAssetType = allocationBucket.allocation_type === "fuel_generator" ? "generator" : "vehicle";
+        if (!fuelAssetId) {
+          return NextResponse.json({ error: "Select the vehicle or genset that used the fuel." }, { status: 400 });
+        }
+        const { data, error: assetError } = await supabase
+          .from("app_expense_fuel_assets")
+          .select("asset_id, country, nest_id, asset_type, is_active")
+          .eq("asset_id", fuelAssetId)
+          .eq("is_active", true)
+          .maybeSingle();
+        if (assetError) throw new Error(assetError.message);
+        if (!data || data.country?.toLowerCase() !== cycle.country.toLowerCase() ||
+          ![null, nestId].includes(data.nest_id == null ? null : Number(data.nest_id)) ||
+          data.asset_type !== expectedAssetType) {
+          return NextResponse.json({ error: "Select an active fuel asset of the matching type assigned to this nest or country." }, { status: 400 });
+        }
+        fuelAsset = data as Record<string, unknown>;
+      } else if (fuelAssetId) {
+        return NextResponse.json({ error: "Fuel assets can only be attached to a fuel allocation." }, { status: 400 });
+      }
+
+      const [itemResult, vendorResult, allocationResult, monthlyAllocationResult] = await Promise.all([
         supabase
           .from("app_expense_catalog_items")
           .select(
@@ -1613,13 +1811,20 @@ export async function POST(request: Request) {
           .eq("cycle_id", cycleId)
           .eq("nest_id", nestId)
           .maybeSingle(),
+        supabase
+          .from("app_expense_allocation_months")
+          .select("monthly_allocation_id")
+          .eq("allocation_id", allocationId)
+          .eq("month_start", `${expenseDate.slice(0, 7)}-01`)
+          .maybeSingle(),
       ]);
 
       if (itemResult.error) throw new Error(itemResult.error.message);
       if (vendorResult.error) throw new Error(vendorResult.error.message);
       if (allocationResult.error) throw new Error(allocationResult.error.message);
+      if (monthlyAllocationResult.error) throw new Error(monthlyAllocationResult.error.message);
 
-      if (!itemResult.data || !vendorResult.data || !allocationResult.data) {
+      if (!itemResult.data || !vendorResult.data || !allocationResult.data || !monthlyAllocationResult.data) {
         return NextResponse.json(
           { error: "The item, vendor, and nest allocation must be valid for this country." },
           { status: 400 },
@@ -1631,6 +1836,9 @@ export async function POST(request: Request) {
         .insert({
           cycle_id: cycleId,
           nest_id: nestId,
+          allocation_id: allocationId,
+          fuel_asset_id: fuelAsset ? fuelAsset.asset_id : null,
+          expense_date: expenseDate,
           item_id: itemId,
           vendor_id: vendorId,
           item_code_snapshot: itemResult.data.item_code,
@@ -1670,7 +1878,7 @@ export async function POST(request: Request) {
           created_by: user.userId,
         })
         .select(
-          "expense_id, cycle_id, nest_id, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, team, gl_code, category, expense_type, summary_group, description, unit_measure, quantity, unit_cost, blanket_po, comment, created_by, created_at",
+          "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, team, gl_code, category, expense_type, summary_group, description, unit_measure, quantity, unit_cost, blanket_po, comment, created_by, created_at",
         )
         .single();
 
@@ -1766,7 +1974,7 @@ export async function POST(request: Request) {
 
       const { data: current, error: currentError } = await supabase
         .from("app_expense_entries")
-        .select("expense_id, created_by, amount, actual_amount, status, nest_id")
+        .select("expense_id, created_by, amount, actual_amount, status, nest_id, allocation_id, expense_date")
         .eq("expense_id", expenseId)
         .eq("cycle_id", cycleId)
         .maybeSingle();
@@ -1814,7 +2022,7 @@ export async function POST(request: Request) {
 
       if (status !== "rejected") {
         const nestId = Number(current.nest_id);
-        const [allocationResult, entriesResult, fuelResult] = await Promise.all([
+        const [allocationResult, entriesResult] = await Promise.all([
           supabase
             .from("app_expense_nest_allocations")
             .select("allocation_amount")
@@ -1823,12 +2031,7 @@ export async function POST(request: Request) {
             .maybeSingle(),
           supabase
             .from("app_expense_entries")
-            .select("expense_id, amount, actual_amount, status")
-            .eq("cycle_id", cycleId)
-            .eq("nest_id", nestId),
-          supabase
-            .from("app_expense_fuel_plans")
-            .select("*")
+            .select("expense_id, amount, actual_amount, status, allocation_id, expense_date")
             .eq("cycle_id", cycleId)
             .eq("nest_id", nestId),
         ]);
@@ -1837,35 +2040,35 @@ export async function POST(request: Request) {
           throw new Error(allocationResult.error.message);
         }
         if (entriesResult.error) throw new Error(entriesResult.error.message);
-        if (fuelResult.error) throw new Error(fuelResult.error.message);
-
-        const allocation = Number(
-          allocationResult.data?.allocation_amount ?? 0,
-        );
-        const otherExpenses = (entriesResult.data ?? [])
-          .filter(
-            (entry) =>
-              entry.expense_id !== expenseId &&
-              !["rejected", "cancelled"].includes(String(entry.status)),
-          )
-          .reduce(
-            (sum, entry) =>
-              sum + Number(entry.actual_amount ?? entry.amount ?? 0),
-            0,
-          );
-        const fuelForecast = (fuelResult.data ?? []).reduce(
-          (sum, plan) =>
-            sum +
-            Number(
-              plan.actual_quarterly_cost ??
-                plan.quarterly_cost ??
-                plan.estimated_quarterly_cost ??
-                0,
-            ),
-          0,
-        );
-        const remainingBeforeThisExpense =
-          allocation - otherExpenses - fuelForecast;
+        const thisMonth = String(current.expense_date ?? "").slice(0, 7);
+        let allocated = Number(allocationResult.data?.allocation_amount ?? 0);
+        let otherExpenses = (entriesResult.data ?? [])
+          .filter((entry) => entry.expense_id !== expenseId &&
+            !["rejected", "cancelled"].includes(String(entry.status)))
+          .reduce((sum, entry) => sum + Number(entry.actual_amount ?? entry.amount ?? 0), 0);
+        if (current.allocation_id && thisMonth) {
+          const [monthlyResult, bucketEntriesResult] = await Promise.all([
+            supabase.from("app_expense_allocation_months")
+              .select("allocated_amount")
+              .eq("allocation_id", current.allocation_id)
+              .eq("month_start", `${thisMonth}-01`)
+              .maybeSingle(),
+            supabase.from("app_expense_entries")
+              .select("expense_id, amount, actual_amount, status")
+              .eq("cycle_id", cycleId)
+              .eq("nest_id", nestId)
+              .eq("allocation_id", current.allocation_id)
+              .eq("expense_date", current.expense_date),
+          ]);
+          if (monthlyResult.error) throw new Error(monthlyResult.error.message);
+          if (bucketEntriesResult.error) throw new Error(bucketEntriesResult.error.message);
+          allocated = Number(monthlyResult.data?.allocated_amount ?? 0);
+          otherExpenses = (bucketEntriesResult.data ?? [])
+            .filter((entry) => entry.expense_id !== expenseId &&
+              !["rejected", "cancelled"].includes(String(entry.status)))
+            .reduce((sum, entry) => sum + Number(entry.actual_amount ?? entry.amount ?? 0), 0);
+        }
+        const remainingBeforeThisExpense = allocated - otherExpenses;
 
         if (
           parsedActualAmount > remainingBeforeThisExpense &&

@@ -16,6 +16,8 @@ type WorkspaceData = {
   cycles: Row[];
   selectedCycle: Row | null;
   allocations: Row[];
+  allocationBuckets: Row[];
+  monthlyAllocations: Row[];
   budgetLines: Row[];
   planLines: Row[];
   planLineQuotes: Row[];
@@ -44,6 +46,8 @@ const EMPTY_DATA: WorkspaceData = {
   cycles: [],
   selectedCycle: null,
   allocations: [],
+  allocationBuckets: [],
+  monthlyAllocations: [],
   budgetLines: [],
   planLines: [],
   planLineQuotes: [],
@@ -320,10 +324,16 @@ export function QuarterlyExpenseWorkspace({
   const [planLineDraft, setPlanLineDraft] = useState<Row | null>(null);
   const [expenseDraft, setExpenseDraft] = useState({
     nestId: "",
+    allocationId: "",
+    fuelAssetId: "",
+    expenseDate: "",
     amount: "",
     quantity: "1",
     unitCost: "",
   });
+  const [selectedSpendMonth, setSelectedSpendMonth] = useState("");
+  const [customAllocationNestId, setCustomAllocationNestId] = useState("");
+  const [customAllocationName, setCustomAllocationName] = useState("");
 
   const isFinance = mode === "finance";
   const canManage = Boolean(data.permissions.canManageCountry);
@@ -333,6 +343,20 @@ export function QuarterlyExpenseWorkspace({
     data.cycles.find((cycle) => String(cycle.cycle_id) === cycleId) ??
     data.selectedCycle ??
     null;
+  const quarterMonths = useMemo(() => {
+    if (!selectedCycle) return [] as Array<{ value: string; label: string }>;
+    const firstMonth = (Number(selectedCycle.quarter) - 1) * 3;
+    return [0, 1, 2].map((offset) => {
+      const date = new Date(Date.UTC(Number(selectedCycle.fiscal_year), firstMonth + offset, 1));
+      return {
+        value: date.toISOString().slice(0, 10),
+        label: new Intl.DateTimeFormat(undefined, { month: "long", year: "numeric", timeZone: "UTC" }).format(date),
+      };
+    });
+  }, [selectedCycle]);
+  const activeSpendMonth = quarterMonths.some((month) => month.value === selectedSpendMonth)
+    ? selectedSpendMonth
+    : quarterMonths[0]?.value ?? "";
   const quarterGroups = useMemo(() => {
     const groups = new Map<string, Row[]>();
     for (const cycle of data.cycles) {
@@ -404,8 +428,8 @@ export function QuarterlyExpenseWorkspace({
   ) {
     const editableActions = new Set([
       "save_fx_rate",
-      "save_allocation",
-      "save_allocations",
+      "save_allocation_bucket",
+      "delete_allocation_bucket",
       "save_budget_line",
       "save_plan_line",
       "delete_plan_line",
@@ -477,6 +501,10 @@ export function QuarterlyExpenseWorkspace({
 
       if (result) {
         form.reset();
+        if (action === "save_allocation_bucket" && !values.allocationId) {
+          setCustomAllocationNestId("");
+          setCustomAllocationName("");
+        }
 
         if (action === "create_cycle" && result.cycle?.cycle_id) {
           const newCycleId = String(result.cycle.cycle_id);
@@ -493,6 +521,9 @@ export function QuarterlyExpenseWorkspace({
           if (action === "add_expense") {
             setExpenseDraft({
               nestId: "",
+              allocationId: "",
+              fuelAssetId: "",
+              expenseDate: "",
               amount: "",
               quantity: "1",
               unitCost: "",
@@ -528,12 +559,10 @@ export function QuarterlyExpenseWorkspace({
       );
 
     const fuelForecast = (data.fuelPlans ?? []).reduce((sum, plan) => {
-      const actual = plan.actual_quarterly_cost;
-      const forecast = plan.quarterly_cost ?? plan.estimated_quarterly_cost;
-      return sum + numberValue(actual ?? forecast);
+      return sum + numberValue(plan.quarterly_cost ?? plan.estimated_quarterly_cost);
     }, 0);
 
-    const remaining = allocated - spent - fuelForecast;
+    const remaining = allocated - spent;
 
     return { allocated, spent, fuelForecast, remaining };
   }, [currentAllocations, cycleEntries, data.fuelPlans]);
@@ -617,21 +646,6 @@ export function QuarterlyExpenseWorkspace({
     return nest ? getNestLabel(nest) : text(nestId);
   }
 
-  function fuelCostForNest(nestId: unknown) {
-    return (data.fuelPlans ?? [])
-      .filter((plan) => String(plan.nest_id) === String(nestId))
-      .reduce(
-        (sum, plan) =>
-          sum +
-          numberValue(
-            plan.actual_quarterly_cost ??
-              plan.quarterly_cost ??
-              plan.estimated_quarterly_cost,
-          ),
-        0,
-      );
-  }
-
   function activityCostForNest(nestId: unknown) {
     return cycleEntries
       .filter(
@@ -653,13 +667,11 @@ export function QuarterlyExpenseWorkspace({
     expenseDraft.amount.trim() !== ""
       ? Number(expenseDraft.amount)
       : previewQuantity * previewUnitCost;
-  const previewAllocation = currentAllocations.find(
-    (allocation) => String(allocation.nest_id) === expenseDraft.nestId,
-  );
-  const previewAllocated = numberValue(previewAllocation?.allocation_amount);
-  const previewCommitted = expenseDraft.nestId
-    ? activityCostForNest(expenseDraft.nestId) +
-      fuelCostForNest(expenseDraft.nestId)
+  const previewBucket = data.allocationBuckets.find((bucket) => String(bucket.allocation_id) === expenseDraft.allocationId);
+  const previewMonth = (expenseDraft.expenseDate || quarterMonths[0]?.value || "").slice(0, 7);
+  const previewAllocated = numberValue(data.monthlyAllocations.find((row) => String(row.allocation_id) === expenseDraft.allocationId && String(row.month_start).slice(0, 7) === previewMonth)?.allocated_amount);
+  const previewCommitted = expenseDraft.allocationId
+    ? cycleEntries.filter((entry) => String(entry.allocation_id) === expenseDraft.allocationId && String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) === previewMonth && !["rejected", "cancelled"].includes(String(entry.status))).reduce((sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount), 0)
     : 0;
   const previewRemaining = previewAllocated - previewCommitted;
   const previewAfterRequest = previewRemaining - numberValue(previewAmount);
@@ -1147,19 +1159,19 @@ return (
           <Card
             title="Recorded expenses"
             value={money(summary.spent, currency)}
-            detail="Submitted and approved expense entries"
+            detail="Submitted amounts, including pending review"
             accent="blue"
           />
           <Card
-            title="Fuel plan"
+            title="Fuel forecast"
             value={money(summary.fuelForecast, currency)}
-            detail="Forecast, or recorded actual fuel cost"
+            detail="Planning estimate only; expense entries drive balances"
             accent="amber"
           />
           <Card
             title="Unallocated balance"
             value={money(summary.remaining, currency)}
-            detail="Allocations less expenses and fuel plan"
+            detail="Category allocations less recorded expenses"
             accent={summary.remaining < 0 ? "amber" : "emerald"}
           />
         </section>
@@ -1168,8 +1180,8 @@ return (
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
             <SectionHeading
               eyebrow="Country planning"
-              title="Allocate the quarter to each nest"
-              description="Enter the amount each nest should organise its quarterly expenses around."
+              title="Build nest allocations by category and month"
+              description="Set a separate amount for each month and budget category. The quarterly nest total is calculated from these lines. Fuel for vehicles and gensets stays separate."
             />
 
             {!selectedCycle ? (
@@ -1177,69 +1189,77 @@ return (
                 Create or select a quarter before setting nest allocations.
               </EmptyState>
             ) : (
-              <form
-                onSubmit={handleForm(
-                  "save_allocations",
-                  (form) => {
-                    const values = new FormData(form);
-                    const allocations = data.nests
-                      .map((nest) => {
-                        const nestId = getNestId(nest);
-                        if (nestId === null) return null;
-
-                        return {
-                          nest_id: nestId,
-                          allocated_amount: Number(
-                            values.get(`allocation_${nestId}`) || 0,
-                          ),
-                        };
-                      })
-                      .filter((allocation) => allocation !== null);
-
-                    return { allocations };
-                  },
-                  "Nest allocations saved.",
-                )}
-              >
-                <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
-                  {data.nests.map((nest, index) => {
-                    const nestId = getNestId(nest);
-                    if (nestId === null) return null;
-
-                    const allocation = currentAllocations.find(
-                      (row) => String(row.nest_id) === String(nestId),
-                    );
-
-                    return (
-                      <Field
-                        key={`nest-allocation-${String(nestId)}-${index}`}
-                        label={getNestLabel(nest)}
-                      >
-                        <div className="relative">
-                          <span className="pointer-events-none absolute left-3 top-1/2 -translate-y-1/2 text-xs font-bold text-slate-400">
-                            {currency}
-                          </span>
-                          <input
-                            className={`${inputClass} pl-14`}
-                            type="number"
-                            min="0"
-                            step="0.01"
-                            name={`allocation_${nestId}`}
-                            defaultValue={allocation?.allocation_amount ?? 0}
-                          />
+              <div className="space-y-5">
+                {data.nests.map((nest, nestIndex) => {
+                  const nestId = getNestId(nest);
+                  if (nestId === null) return null;
+                  const buckets = data.allocationBuckets.filter((bucket) => String(bucket.nest_id) === String(nestId));
+                  return (
+                    <div key={`allocation-builder-${String(nestId)}-${nestIndex}`} className="rounded-2xl border border-slate-200 p-4">
+                      <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                        <div>
+                          <h3 className="font-bold text-slate-950">{getNestLabel(nest)}</h3>
+                          <p className="mt-1 text-xs text-slate-500">Quarter total: {money(currentAllocations.find((row) => String(row.nest_id) === String(nestId))?.allocation_amount, currency)}</p>
                         </div>
-                      </Field>
-                    );
-                  })}
-                </div>
-
-                <button
-                  className={`${buttonPrimary} mt-4`}
-                  disabled={saving}
-                >
-                  Save allocations
-                </button>
-              </form>
+                        <button type="button" className={buttonSecondary} disabled={!canEditCycle} onClick={() => { setCustomAllocationNestId(String(nestId)); setCustomAllocationName(""); }}>Add budget category</button>
+                      </div>
+                      <div className="space-y-3">
+                        {buckets.map((bucket, bucketIndex) => {
+                          const isCustom = bucket.allocation_type === "custom";
+                          const bucketMonths = quarterMonths.map((month) => ({
+                            monthStart: month.value,
+                            allocatedAmount: data.monthlyAllocations.find((row) => String(row.allocation_id) === String(bucket.allocation_id) && String(row.month_start).slice(0, 10) === month.value)?.allocated_amount ?? 0,
+                          }));
+                          const total = bucketMonths.reduce((sum, month) => sum + numberValue(month.allocatedAmount), 0);
+                          return (
+                            <form key={`allocation-bucket-${bucket.allocation_id}-${bucketIndex}`} className="grid gap-3 rounded-xl bg-slate-50 p-3 lg:grid-cols-[minmax(10rem,1fr)_repeat(3,minmax(8rem,1fr))_auto] lg:items-end" onSubmit={handleForm("save_allocation_bucket", (form) => {
+                              const values = new FormData(form);
+                              return {
+                                allocationId: bucket.allocation_id,
+                                nestId,
+                                allocationKey: bucket.allocation_key,
+                                allocationName: values.get("allocation_name"),
+                                allocationType: bucket.allocation_type,
+                                months: quarterMonths.map((month, index) => ({ monthStart: month.value, allocatedAmount: Number(values.get(`month_${index}`) || 0) })),
+                              };
+                            }, "Monthly category allocation saved.")}>
+                              <div className="lg:pb-2">
+                                <p className="text-sm font-bold text-slate-900">{bucket.allocation_name}</p>
+                                <p className="mt-1 text-xs text-slate-500">Quarter total: {money(total, currency)}</p>
+                              </div>
+                              {quarterMonths.map((month, monthIndex) => (
+                                <Field key={`${bucket.allocation_id}-${month.value}`} label={month.label}>
+                                  <input className={inputClass} name={`month_${monthIndex}`} type="number" min="0" step="0.01" defaultValue={bucketMonths[monthIndex]?.allocatedAmount ?? 0} required disabled={!canEditCycle} />
+                                </Field>
+                              ))}
+                              <div className="flex gap-2">
+                                <button className={buttonPrimary} disabled={saving || !canEditCycle}>Save</button>
+                                {isCustom && <button type="button" className="rounded-xl border border-rose-200 px-3 py-2 text-xs font-bold text-rose-700" disabled={saving || !canEditCycle} onClick={() => void submitAction("delete_allocation_bucket", { allocationId: bucket.allocation_id })}>Remove</button>}
+                              </div>
+                              <input type="hidden" name="allocation_name" value={bucket.allocation_name} />
+                            </form>
+                          );
+                        })}
+                      </div>
+                      {customAllocationNestId === String(nestId) && (
+                        <form className="mt-4 flex flex-wrap items-end gap-3 rounded-xl border border-violet-200 bg-violet-50 p-3" onSubmit={handleForm("save_allocation_bucket", () => ({
+                          nestId,
+                          allocationKey: `custom_${Date.now().toString(36)}`,
+                          allocationName: customAllocationName,
+                          allocationType: "custom",
+                          months: quarterMonths.map((month) => ({ monthStart: month.value, allocatedAmount: 0 })),
+                        }), "Budget category added.")}>
+                          <Field label="Category name" className="min-w-64 flex-1">
+                            <input className={inputClass} value={customAllocationName} onChange={(event) => setCustomAllocationName(event.target.value)} placeholder="e.g. Generator maintenance" required />
+                          </Field>
+                          <button className={buttonPrimary} disabled={saving || !canEditCycle}>Add category</button>
+                          <button type="button" className={buttonSecondary} onClick={() => setCustomAllocationNestId("")}>Cancel</button>
+                        </form>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             )}
           </section>
         )}
@@ -1340,18 +1360,16 @@ return (
                       <Th>Nest</Th>
                       <Th>Allocated</Th>
                       <Th>Recorded</Th>
-                      <Th>Fuel</Th>
                       <Th>Available</Th>
                     </tr>
                   </thead>
                   <tbody>
                     {currentAllocations.map((allocation, index) => {
                       const spent = activityCostForNest(allocation.nest_id);
-                      const fuel = fuelCostForNest(allocation.nest_id);
                       const allocated = numberValue(
                         allocation.allocation_amount,
                       );
-                      const available = allocated - spent - fuel;
+                      const available = allocated - spent;
 
                       return (
                         <tr
@@ -1364,7 +1382,6 @@ return (
                           </Td>
                           <Td>{money(allocated, currency)}</Td>
                           <Td>{money(spent, currency)}</Td>
-                          <Td>{money(fuel, currency)}</Td>
                           <Td
                             className={
                               available < 0
@@ -1387,6 +1404,47 @@ return (
             )}
           </div>
         </section>
+
+        {selectedCycle && (
+          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-end justify-between gap-4">
+              <SectionHeading
+                eyebrow="Monthly allocation control"
+                title="Fuel and budget spend by nest"
+                description="Compare each category’s monthly limit with submitted and approved expenses. Pending review entries are included in committed spend."
+              />
+              <Field label="Month">
+                <select className={selectClass} value={activeSpendMonth} onChange={(event) => setSelectedSpendMonth(event.target.value)}>
+                  {quarterMonths.map((month) => <option key={month.value} value={month.value}>{month.label}</option>)}
+                </select>
+              </Field>
+            </div>
+            {data.allocationBuckets.length ? (
+              <TableWrap>
+                <table className="min-w-full border-collapse">
+                  <thead><tr><Th>Nest</Th><Th>Budget category</Th><Th>Month allocation</Th><Th>Committed spend</Th><Th>Balance</Th></tr></thead>
+                  <tbody>
+                    {data.allocationBuckets.map((bucket, index) => {
+                      const monthly = data.monthlyAllocations.find((row) => String(row.allocation_id) === String(bucket.allocation_id) && String(row.month_start).slice(0, 10) === activeSpendMonth);
+                      const committed = cycleEntries.filter((entry) => String(entry.allocation_id) === String(bucket.allocation_id) && String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) === activeSpendMonth.slice(0, 7) && !["rejected", "cancelled"].includes(String(entry.status))).reduce((sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount), 0);
+                      const amount = numberValue(monthly?.allocated_amount);
+                      const balance = amount - committed;
+                      return (
+                        <tr key={`monthly-spend-${bucket.allocation_id}-${index}`}>
+                          <Td className="font-semibold text-slate-900">{nestName(bucket.nest_id)}</Td>
+                          <Td>{bucket.allocation_name}</Td>
+                          <Td>{money(amount, currency)}</Td>
+                          <Td>{money(committed, currency)}</Td>
+                          <Td className={balance < 0 ? "font-bold text-rose-700" : "font-bold text-emerald-700"}>{money(balance, currency)}</Td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </TableWrap>
+            ) : <EmptyState>Monthly allocation categories will appear when the quarter is opened.</EmptyState>}
+          </section>
+        )}
 
         {isFinance && (
           <>
@@ -1776,6 +1834,9 @@ return (
 
                   return {
                     nest_id: values.get("nest_id"),
+                    allocation_id: values.get("allocation_id"),
+                    fuel_asset_id: values.get("fuel_asset_id"),
+                    expense_date: values.get("expense_date"),
                     item_id: itemId || null,
                     item_code: item?.item_code || values.get("item_code"),
                     description:
@@ -1816,6 +1877,8 @@ return (
                     setExpenseDraft((current) => ({
                       ...current,
                       nestId: event.target.value,
+                      allocationId: "",
+                      fuelAssetId: "",
                     }))
                   }
                 >
@@ -1843,6 +1906,30 @@ return (
                   })}
                 </select>
               </Field>
+
+              <Field label="Budget allocation" hint="The selected category and month control the remaining balance.">
+                <select className={selectClass} name="allocation_id" value={expenseDraft.allocationId} required onChange={(event) => setExpenseDraft((current) => ({ ...current, allocationId: event.target.value, fuelAssetId: "" }))}>
+                  <option value="">Select a category</option>
+                  {data.allocationBuckets.filter((bucket) => String(bucket.nest_id) === expenseDraft.nestId).map((bucket, index) => (
+                    <option key={`expense-allocation-${bucket.allocation_id}-${index}`} value={bucket.allocation_id}>{bucket.allocation_name}</option>
+                  ))}
+                </select>
+              </Field>
+
+              <Field label="Expense date" hint="Record the month in which this fuel or cost was incurred.">
+                <input className={inputClass} type="date" name="expense_date" value={expenseDraft.expenseDate || quarterMonths[0]?.value || ""} min={quarterMonths[0]?.value} max={quarterMonths[2]?.value ? new Date(Date.UTC(Number(selectedCycle?.fiscal_year), Number(selectedCycle?.quarter) * 3, 0)).toISOString().slice(0, 10) : undefined} onChange={(event) => setExpenseDraft((current) => ({ ...current, expenseDate: event.target.value }))} required />
+              </Field>
+
+              {previewBucket && ["fuel_generator", "fuel_vehicle"].includes(String(previewBucket.allocation_type)) && (
+                <Field label={previewBucket.allocation_type === "fuel_generator" ? "Genset" : "Vehicle"}>
+                  <select className={selectClass} name="fuel_asset_id" value={expenseDraft.fuelAssetId} required onChange={(event) => setExpenseDraft((current) => ({ ...current, fuelAssetId: event.target.value }))}>
+                    <option value="">Select fuel asset</option>
+                    {data.fuelAssets.filter((asset) => asset.is_active !== false && asset.asset_type === (previewBucket.allocation_type === "fuel_generator" ? "generator" : "vehicle") && (asset.nest_id == null || String(asset.nest_id) === expenseDraft.nestId)).map((asset, index) => (
+                      <option key={`fuel-asset-expense-${asset.asset_id}-${index}`} value={asset.asset_id}>{asset.identifier}{asset.model ? ` · ${asset.model}` : ""}</option>
+                    ))}
+                  </select>
+                </Field>
+              )}
 
               <Field
                 label="Catalog item"
@@ -2104,13 +2191,13 @@ return (
                 <div>
                   <p className="text-sm font-bold text-violet-950">
                     {expenseDraft.nestId
-                      ? `${nestName(expenseDraft.nestId)} balance preview`
+                      ? `${nestName(expenseDraft.nestId)} · ${text(previewBucket?.allocation_name, "Select a budget")}`
                       : "Balance preview"}
                   </p>
                   <p className="mt-1 text-xs leading-5 text-violet-800">
                     {expenseDraft.nestId
-                      ? `Before this request: ${money(previewRemaining, currency)} available. This request: ${money(previewAmount, currency)}. After submission: ${money(previewAfterRequest, currency)}. Pending requests count against the balance; approval replaces the request amount with the actual amount.`
-                      : "Select a nest and enter an amount to see its available balance before and after this request."}
+                      ? `For ${quarterMonths.find((month) => month.value.slice(0, 7) === previewMonth)?.label ?? "this month"}: ${money(previewAllocated, currency)} allocated, ${money(previewCommitted, currency)} committed, ${money(previewRemaining, currency)} remaining. This request: ${money(previewAmount, currency)}; balance after submission: ${money(previewAfterRequest, currency)}.`
+                      : "Select a nest, budget category, and expense month to see the monthly balance before and after this request."}
                   </p>
                 </div>
                 <button className={buttonPrimary} disabled={saving}>
@@ -2134,6 +2221,8 @@ return (
                 <thead>
                   <tr>
                     <Th>Nest</Th>
+                    <Th>Expense date</Th>
+                    <Th>Budget allocation</Th>
                     <Th>Activity</Th>
                     <Th>Vendor</Th>
                     <Th>GL / Category</Th>
@@ -2147,6 +2236,11 @@ return (
                     <tr key={`expense-entry-${String(entry.expense_id ?? "unknown")}-${index}`}>
                       <Td className="font-semibold text-slate-900">
                         {nestName(entry.nest_id)}
+                      </Td>
+                      <Td>{text(entry.expense_date ?? String(entry.created_at ?? "").slice(0, 10))}</Td>
+                      <Td>
+                        <p>{text(data.allocationBuckets.find((bucket) => String(bucket.allocation_id) === String(entry.allocation_id))?.allocation_name, "Legacy / unassigned")}</p>
+                        {entry.fuel_asset_id && <p className="mt-1 text-xs text-slate-500">{text(data.fuelAssets.find((asset) => String(asset.asset_id) === String(entry.fuel_asset_id))?.identifier)}</p>}
                       </Td>
                       <Td>
                         <p className="font-semibold text-slate-900">
@@ -2818,115 +2912,12 @@ return (
         )}
 
         {data.fuelPlans.length > 0 && (
-          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+          <section className="rounded-2xl border border-amber-200 bg-amber-50 p-5">
             <SectionHeading
-              eyebrow="Fuel actuals"
-              title="Record quarterly fuel actuals"
-              description="Use this after the quarter’s fuel activity is known to compare actual litres and cost with the plan."
+              eyebrow="Fuel forecast"
+              title="Quarterly plans are estimates"
+              description="Record each vehicle or genset fuel purchase as an expense in Activities & expenses. That entry is assigned to its monthly fuel allocation and updates the remaining balance. Fuel plans remain forecasts and do not deduct from the allocation."
             />
-
-            <div className="space-y-3">
-              {data.fuelPlans.map((plan, index) => (
-                <form
-                  key={`fuel-plan-${String(
-                    plan.fuel_plan_id ?? plan.plan_id ?? "unknown",
-                  )}-${index}`}
-                  className="grid gap-3 rounded-xl border border-slate-200 p-4 sm:grid-cols-2 xl:grid-cols-5"
-                  onSubmit={handleForm(
-                    "record_fuel_actual",
-                    (form) => {
-                      const values = new FormData(form);
-
-                      return {
-                        fuel_plan_id:
-                          plan.fuel_plan_id || plan.plan_id,
-                        actual_monthly_activity: Number(
-                          values.get("actual_monthly_activity") || 0,
-                        ),
-                        actual_quarterly_litres: Number(
-                          values.get("actual_quarterly_litres") || 0,
-                        ),
-                        actual_quarterly_cost: Number(
-                          values.get("actual_quarterly_cost") || 0,
-                        ),
-                        actual_notes: values.get("actual_notes"),
-                      };
-                    },
-                    "Fuel actuals recorded.",
-                  )}
-                >
-                  <div className="xl:col-span-2">
-                    <p className="font-bold text-slate-900">
-                      {text(
-                        data.fuelAssets.find((asset) => String(asset.asset_id) === String(plan.asset_id))?.identifier,
-                        "Fuel asset",
-                      )}
-                    </p>
-                    <p className="mt-1 text-xs text-slate-500">
-                      {text(data.fuelAssets.find((asset) => String(asset.asset_id) === String(plan.asset_id))?.model, "Fuel")}
-                      {" · "}{text(plan.vendor_name_snapshot, "Vendor not selected")}
-                      {" · Plan: "}{money(plan.estimated_quarterly_cost, currency)}
-                      {" · "}{numberValue(plan.estimated_quarterly_litres)} litres
-                    </p>
-                  </div>
-
-                  <Field label="Actual activity">
-                    <input
-                      className={inputClass}
-                      name="actual_monthly_activity"
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      defaultValue={plan.actual_monthly_activity ?? ""}
-                      disabled={!canManage || !canEditCycle}
-                    />
-                  </Field>
-
-                  <Field label="Actual quarter litres">
-                    <input
-                      className={inputClass}
-                      name="actual_quarterly_litres"
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      defaultValue={plan.actual_quarterly_litres ?? ""}
-                      disabled={!canManage || !canEditCycle}
-                    />
-                  </Field>
-
-                  <Field label="Actual quarter cost">
-                    <input
-                      className={inputClass}
-                      name="actual_quarterly_cost"
-                      type="number"
-                      min="0"
-                      step="0.01"
-                      defaultValue={plan.actual_quarterly_cost ?? ""}
-                      disabled={!canManage || !canEditCycle}
-                    />
-                  </Field>
-
-                  <Field
-                    label="Actual notes"
-                    className="sm:col-span-2 xl:col-span-4"
-                  >
-                    <input
-                      className={inputClass}
-                      name="actual_notes"
-                      defaultValue={plan.actual_notes ?? ""}
-                      placeholder="Notes"
-                      disabled={!canManage || !canEditCycle}
-                    />
-                  </Field>
-
-                  <div className="flex items-end">
-                    <button className={buttonPrimary} disabled={saving || !canManage || !canEditCycle}>
-                      Save actuals
-                    </button>
-                  </div>
-                </form>
-              ))}
-            </div>
           </section>
         )}
 
