@@ -1867,16 +1867,9 @@ return (
                     vendor_id: vendorId || null,
                     vendor_name:
                       vendor?.vendor_name || values.get("vendor_name") || "",
-                    department: values.get("department"),
-                    team: values.get("team"),
                     gl_code: values.get("gl_code") || item?.gl_code || "",
-                    category: values.get("category") || item?.category || "",
                     expense_type:
                       values.get("expense_type") || item?.expense_type || "",
-                    summary_group:
-                      values.get("summary_group") ||
-                      item?.summary_group ||
-                      "",
                     unit: values.get("unit") || item?.unit_measure || "",
                     quantity,
                     unit_cost: unitCost,
@@ -2002,28 +1995,12 @@ return (
                 </div>
               </Field>
 
-              <Field label="Activity / description">
-                <input
-                  className={inputClass}
+              <Field label="Activity / description" className="sm:col-span-2 xl:col-span-3">
+                <textarea
+                  className={`${inputClass} min-h-24 resize-y`}
                   name="description"
-                  placeholder="What is being done or purchased?"
+                  placeholder="Describe what was purchased or the fuel use…"
                   required
-                />
-              </Field>
-
-              <Field label="Department">
-                <input
-                  className={inputClass}
-                  name="department"
-                  placeholder="Facilities, Operations…"
-                />
-              </Field>
-
-              <Field label="Team">
-                <input
-                  className={inputClass}
-                  name="team"
-                  placeholder="Team or cost centre"
                 />
               </Field>
 
@@ -2043,22 +2020,6 @@ return (
                     </option>
                   ))}
                 </select>
-              </Field>
-
-              <Field label="Category">
-                <input
-                  className={inputClass}
-                  name="category"
-                  placeholder="Fuel, travel, facilities…"
-                />
-              </Field>
-
-              <Field label="Summary group">
-                <input
-                  className={inputClass}
-                  name="summary_group"
-                  placeholder="COGS, OPEX, Capex…"
-                />
               </Field>
 
               <Field label="Expense type">

@@ -1873,9 +1873,11 @@ export async function POST(request: Request) {
           gl_code:
             String(body.glCode ?? "").trim() || itemResult.data.gl_code || null,
           category:
-            String(body.category ?? "").trim() ||
-            itemResult.data.category ||
-            null,
+            fuelAsset
+              ? "Fuel"
+              : String(body.category ?? "").trim() ||
+                itemResult.data.category ||
+                null,
           expense_type: resolveEntryExpenseType(
             body.expenseType,
             itemResult.data.expense_type,
