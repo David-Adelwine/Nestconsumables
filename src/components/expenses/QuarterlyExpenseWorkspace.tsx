@@ -677,7 +677,7 @@ export function QuarterlyExpenseWorkspace({
       ? Number(expenseDraft.amount)
       : previewQuantity * previewUnitCost;
   const previewBucket = data.allocationBuckets.find((bucket) => String(bucket.allocation_id) === expenseDraft.allocationId);
-  const previewMonth = (expenseDraft.expenseDate || quarterMonths[0]?.value || "").slice(0, 7);
+  const previewMonth = expenseDraft.expenseDate.slice(0, 7);
   const previewAllocated = numberValue(data.monthlyAllocations.find((row) => String(row.allocation_id) === expenseDraft.allocationId && String(row.month_start).slice(0, 7) === previewMonth)?.allocated_amount);
   const previewCommitted = expenseDraft.allocationId
     ? cycleEntries.filter((entry) => String(entry.allocation_id) === expenseDraft.allocationId && String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) === previewMonth && !["rejected", "cancelled"].includes(String(entry.status))).reduce((sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount), 0)
@@ -1939,8 +1939,8 @@ return (
                 </select>
               </Field>
 
-              <Field label="Expense date" hint="Record the month in which this fuel or cost was incurred.">
-                <input className={inputClass} type="date" name="expense_date" value={expenseDraft.expenseDate || quarterMonths[0]?.value || ""} min={quarterMonths[0]?.value} max={quarterMonths[2]?.value ? new Date(Date.UTC(Number(selectedCycle?.fiscal_year), Number(selectedCycle?.quarter) * 3, 0)).toISOString().slice(0, 10) : undefined} onChange={(event) => setExpenseDraft((current) => ({ ...current, expenseDate: event.target.value }))} required />
+              <Field label="Expense date" hint="Select the actual date spent. The app uses its month for the matching allocation and balance.">
+                <input className={inputClass} type="date" name="expense_date" value={expenseDraft.expenseDate} min={quarterMonths[0]?.value} max={quarterMonths[2]?.value ? new Date(Date.UTC(Number(selectedCycle?.fiscal_year), Number(selectedCycle?.quarter) * 3, 0)).toISOString().slice(0, 10) : undefined} onChange={(event) => setExpenseDraft((current) => ({ ...current, expenseDate: event.target.value }))} required />
               </Field>
 
               {previewBucket && ["fuel_generator", "fuel_vehicle"].includes(String(previewBucket.allocation_type)) && (
@@ -2218,9 +2218,9 @@ return (
                       : "Balance preview"}
                   </p>
                   <p className="mt-1 text-xs leading-5 text-violet-800">
-                    {expenseDraft.nestId
+                    {expenseDraft.nestId && expenseDraft.expenseDate
                       ? `For ${quarterMonths.find((month) => month.value.slice(0, 7) === previewMonth)?.label ?? "this month"}: ${money(previewAllocated, currency)} allocated, ${money(previewCommitted, currency)} committed, ${money(previewRemaining, currency)} remaining. This request: ${money(previewAmount, currency)}; balance after submission: ${money(previewAfterRequest, currency)}.`
-                      : "Select a nest, budget category, and expense month to see the monthly balance before and after this request."}
+                      : "Select a nest, budget category, and actual expense date to see the matching monthly balance."}
                   </p>
                 </div>
                 <button className={buttonPrimary} disabled={saving}>

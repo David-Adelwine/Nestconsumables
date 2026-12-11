@@ -22,6 +22,24 @@ type CycleRow = {
   status: string;
 };
 
+const ENTRY_EXPENSE_TYPES = new Set([
+  "recurring",
+  "one_off",
+  "discretionary",
+  "non_discretionary",
+]);
+
+function resolveEntryExpenseType(...values: unknown[]) {
+  for (const value of values) {
+    const normalized = String(value ?? "").trim().toLowerCase();
+    if (ENTRY_EXPENSE_TYPES.has(normalized)) return normalized;
+  }
+
+  // The entry table constraint accepts these four workflow classifications.
+  // Catalog values such as "fuel" belong in category, not expense_type.
+  return "one_off";
+}
+
 function hasAccess(user: AppUser) {
   return (
     hasRole(user, "it_admin") ||
@@ -1858,10 +1876,10 @@ export async function POST(request: Request) {
             String(body.category ?? "").trim() ||
             itemResult.data.category ||
             null,
-          expense_type:
-            String(body.expenseType ?? "").trim() ||
-            itemResult.data.expense_type ||
-            "other",
+          expense_type: resolveEntryExpenseType(
+            body.expenseType,
+            itemResult.data.expense_type,
+          ),
           summary_group:
             String(body.summaryGroup ?? "").trim() ||
             itemResult.data.summary_group ||
