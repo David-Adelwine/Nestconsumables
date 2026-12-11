@@ -110,7 +110,8 @@ function getCountryLabel(item: Row | string, value: string) {
   return item.country_name ?? item.name ?? value;
 }
 
-function getNestId(nest: Row | string | number) {
+function getNestId(nest: Row | string | number | null | undefined) {
+  if (nest === null || nest === undefined) return null;
   if (typeof nest === "string" || typeof nest === "number") return nest;
 
   return nest.nest_id ?? nest.nestId ?? nest.id ?? null;
