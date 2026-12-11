@@ -332,6 +332,7 @@ export function QuarterlyExpenseWorkspace({
     unitCost: "",
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("");
+  const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState("");
   const [allocationNestChoice, setAllocationNestChoice] = useState("");
   const [showCustomAllocationForm, setShowCustomAllocationForm] = useState(false);
   const [customAllocationName, setCustomAllocationName] = useState("");
@@ -366,6 +367,11 @@ export function QuarterlyExpenseWorkspace({
   const activeSpendMonth = quarterMonths.some((month) => month.value === selectedSpendMonth)
     ? selectedSpendMonth
     : quarterMonths[0]?.value ?? "";
+  const monthlyControlNestId = data.nests.some(
+    (nest) => String(getNestId(nest)) === monthlyControlNestChoice,
+  )
+    ? monthlyControlNestChoice
+    : String(getNestId(data.nests[0]) ?? "");
   const quarterGroups = useMemo(() => {
     const groups = new Map<string, Row[]>();
     for (const cycle of data.cycles) {
@@ -549,6 +555,55 @@ export function QuarterlyExpenseWorkspace({
   const cycleEntries = data.entries ?? [];
   const currentAllocations = data.allocations ?? [];
   const currentBudgetLines = data.budgetLines ?? [];
+
+  const monthlySpendRows = data.allocationBuckets
+    .filter((bucket) => String(bucket.nest_id) === monthlyControlNestId)
+    .map((bucket, index) => {
+      const monthly = data.monthlyAllocations.find(
+        (row) =>
+          String(row.allocation_id) === String(bucket.allocation_id) &&
+          String(row.month_start).slice(0, 10) === activeSpendMonth,
+      );
+      const committed = cycleEntries
+        .filter(
+          (entry) =>
+            String(entry.allocation_id) === String(bucket.allocation_id) &&
+            String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) ===
+              activeSpendMonth.slice(0, 7) &&
+            !["rejected", "cancelled"].includes(String(entry.status)),
+        )
+        .reduce(
+          (sum, entry) =>
+            sum + numberValue(entry.actual_amount ?? entry.amount),
+          0,
+        );
+      const amount = numberValue(monthly?.allocated_amount);
+      return {
+        key: `${bucket.allocation_id}-${index}`,
+        name: text(bucket.allocation_name, "Budget category"),
+        amount,
+        committed,
+        balance: amount - committed,
+        utilization: amount > 0 ? (committed / amount) * 100 : 0,
+      };
+    });
+  const monthlyNestAllocation = monthlySpendRows.reduce(
+    (sum, row) => sum + row.amount,
+    0,
+  );
+  const monthlyNestCommitted = monthlySpendRows.reduce(
+    (sum, row) => sum + row.committed,
+    0,
+  );
+  const monthlyNestBalance = monthlyNestAllocation - monthlyNestCommitted;
+  const monthlyNestUtilization = monthlyNestAllocation > 0
+    ? (monthlyNestCommitted / monthlyNestAllocation) * 100
+    : monthlyNestCommitted > 0
+      ? 100
+      : 0;
+  const monthlySpendMonthLabel = quarterMonths.find(
+    (month) => month.value === activeSpendMonth,
+  )?.label;
 
   const summary = useMemo(() => {
     const allocated = currentAllocations.reduce(
@@ -1430,42 +1485,170 @@ return (
 
         {selectedCycle && (
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="flex flex-wrap items-end justify-between gap-4">
+            <div className="flex flex-col gap-4 lg:flex-row lg:items-end lg:justify-between">
               <SectionHeading
                 eyebrow="Monthly allocation control"
-                title="Fuel and budget spend by nest"
-                description="Compare each category’s monthly limit with submitted and approved expenses. Pending review entries are included in committed spend."
+                title="Nest monthly spend"
+                description="Choose a nest and month to see its category limits, committed expenses, and remaining balance. Pending review expenses count as committed."
               />
-              <Field label="Month">
-                <select className={selectClass} value={activeSpendMonth} onChange={(event) => setSelectedSpendMonth(event.target.value)}>
-                  {quarterMonths.map((month) => <option key={month.value} value={month.value}>{month.label}</option>)}
-                </select>
-              </Field>
-            </div>
-            {data.allocationBuckets.length ? (
-              <TableWrap>
-                <table className="min-w-full border-collapse">
-                  <thead><tr><Th>Nest</Th><Th>Budget category</Th><Th>Month allocation</Th><Th>Committed spend</Th><Th>Balance</Th></tr></thead>
-                  <tbody>
-                    {data.allocationBuckets.map((bucket, index) => {
-                      const monthly = data.monthlyAllocations.find((row) => String(row.allocation_id) === String(bucket.allocation_id) && String(row.month_start).slice(0, 10) === activeSpendMonth);
-                      const committed = cycleEntries.filter((entry) => String(entry.allocation_id) === String(bucket.allocation_id) && String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) === activeSpendMonth.slice(0, 7) && !["rejected", "cancelled"].includes(String(entry.status))).reduce((sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount), 0);
-                      const amount = numberValue(monthly?.allocated_amount);
-                      const balance = amount - committed;
+              <div className="grid w-full gap-3 sm:grid-cols-2 lg:w-auto lg:min-w-[26rem]">
+                <Field label="Nest">
+                  <select
+                    className={selectClass}
+                    value={monthlyControlNestId}
+                    onChange={(event) => setMonthlyControlNestChoice(event.target.value)}
+                  >
+                    {data.nests.map((nest, index) => {
+                      const nestId = String(getNestId(nest) ?? "");
                       return (
-                        <tr key={`monthly-spend-${bucket.allocation_id}-${index}`}>
-                          <Td className="font-semibold text-slate-900">{nestName(bucket.nest_id)}</Td>
-                          <Td>{bucket.allocation_name}</Td>
-                          <Td>{money(amount, currency)}</Td>
-                          <Td>{money(committed, currency)}</Td>
-                          <Td className={balance < 0 ? "font-bold text-rose-700" : "font-bold text-emerald-700"}>{money(balance, currency)}</Td>
-                        </tr>
+                        <option key={`${nestId}-${index}`} value={nestId}>
+                          {nestName(nestId)}
+                        </option>
                       );
                     })}
-                  </tbody>
-                </table>
-              </TableWrap>
-            ) : <EmptyState>Monthly allocation categories will appear when the quarter is opened.</EmptyState>}
+                  </select>
+                </Field>
+                <Field label="Month">
+                  <select
+                    className={selectClass}
+                    value={activeSpendMonth}
+                    onChange={(event) => setSelectedSpendMonth(event.target.value)}
+                  >
+                    {quarterMonths.map((month) => (
+                      <option key={month.value} value={month.value}>
+                        {month.label}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+            </div>
+            {monthlyControlNestId && activeSpendMonth ? (
+              <>
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-violet-100 bg-violet-50/70 px-4 py-3">
+                  <div>
+                    <p className="text-sm font-bold text-slate-900">
+                      {nestName(monthlyControlNestId)}
+                    </p>
+                    <p className="mt-0.5 text-xs text-slate-600">
+                      {monthlySpendMonthLabel} · {text(selectedCycle.label, `Q${selectedCycle.quarter} ${selectedCycle.fiscal_year}`)}
+                    </p>
+                  </div>
+                  <span className="rounded-full bg-white px-3 py-1 text-xs font-semibold text-violet-800 ring-1 ring-inset ring-violet-200">
+                    {monthlySpendRows.length} {monthlySpendRows.length === 1 ? "category" : "categories"}
+                  </span>
+                </div>
+
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <div className="rounded-xl border border-slate-200 bg-white p-4">
+                    <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Monthly allocation</p>
+                    <p className="mt-2 text-xl font-bold tracking-tight text-slate-950">{money(monthlyNestAllocation, currency)}</p>
+                    <p className="mt-1 text-xs text-slate-500">Total across this nest’s categories</p>
+                  </div>
+                  <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
+                    <p className="text-xs font-bold uppercase tracking-wide text-amber-800">Committed spend</p>
+                    <p className="mt-2 text-xl font-bold tracking-tight text-amber-950">{money(monthlyNestCommitted, currency)}</p>
+                    <p className="mt-1 text-xs text-amber-800">Includes expenses awaiting review</p>
+                  </div>
+                  <div className={cx(
+                    "rounded-xl border p-4",
+                    monthlyNestBalance < 0
+                      ? "border-rose-200 bg-rose-50/70"
+                      : "border-emerald-200 bg-emerald-50/70",
+                  )}>
+                    <p className={cx(
+                      "text-xs font-bold uppercase tracking-wide",
+                      monthlyNestBalance < 0 ? "text-rose-800" : "text-emerald-800",
+                    )}>Remaining balance</p>
+                    <p className={cx(
+                      "mt-2 text-xl font-bold tracking-tight",
+                      monthlyNestBalance < 0 ? "text-rose-950" : "text-emerald-950",
+                    )}>{money(monthlyNestBalance, currency)}</p>
+                    <p className="mt-1 text-xs text-slate-600">
+                      {monthlyNestBalance < 0 ? "Spend is above the monthly allocation" : "Available for the rest of the month"}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="mt-4 rounded-xl border border-slate-200 bg-slate-50 px-4 py-3">
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <span className="font-semibold text-slate-700">Monthly allocation used</span>
+                    <span className={cx(
+                      "font-bold",
+                      monthlyNestBalance < 0 ? "text-rose-700" : "text-slate-900",
+                    )}>
+                      {monthlyNestAllocation > 0
+                        ? `${monthlyNestUtilization.toFixed(1)}%${monthlyNestBalance < 0 ? " · over allocation" : ""}`
+                        : monthlyNestCommitted > 0
+                          ? "No allocation set · spend recorded"
+                          : "No allocation set"}
+                    </span>
+                  </div>
+                  <div
+                    className="h-2.5 overflow-hidden rounded-full bg-slate-200"
+                    role="progressbar"
+                    aria-label="Monthly allocation used"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.min(100, Math.max(0, monthlyNestUtilization))}
+                  >
+                    <div
+                      className={cx(
+                        "h-full rounded-full transition-all",
+                        monthlyNestBalance < 0 ? "bg-rose-600" : "bg-violet-600",
+                      )}
+                      style={{ width: `${Math.min(100, Math.max(0, monthlyNestUtilization))}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="mt-5">
+                  {monthlySpendRows.length ? (
+                    <TableWrap>
+                      <table className="min-w-full border-collapse">
+                        <thead>
+                          <tr>
+                            <Th>Budget category</Th>
+                            <Th>Monthly allocation</Th>
+                            <Th>Committed spend</Th>
+                            <Th>Remaining</Th>
+                            <Th>Used</Th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {monthlySpendRows.map((row) => (
+                            <tr key={row.key}>
+                              <Td className="font-semibold text-slate-900">{row.name}</Td>
+                              <Td>{money(row.amount, currency)}</Td>
+                              <Td>{money(row.committed, currency)}</Td>
+                              <Td className={row.balance < 0 ? "font-bold text-rose-700" : "font-bold text-emerald-700"}>
+                                {money(row.balance, currency)}
+                              </Td>
+                              <Td>
+                                <span className={cx(
+                                  "inline-flex rounded-full px-2.5 py-1 text-xs font-bold",
+                                  row.balance < 0
+                                    ? "bg-rose-50 text-rose-800"
+                                    : row.utilization >= 80
+                                      ? "bg-amber-50 text-amber-800"
+                                      : "bg-slate-100 text-slate-700",
+                                )}>
+                                  {row.amount > 0 ? `${row.utilization.toFixed(1)}%` : "No limit set"}
+                                </span>
+                              </Td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </TableWrap>
+                  ) : (
+                    <EmptyState>No monthly allocation categories are set for this nest.</EmptyState>
+                  )}
+                </div>
+              </>
+            ) : (
+              <EmptyState>Monthly allocation categories will appear when the quarter is opened.</EmptyState>
+            )}
           </section>
         )}
 
