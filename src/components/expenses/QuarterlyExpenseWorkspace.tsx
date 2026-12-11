@@ -332,7 +332,8 @@ export function QuarterlyExpenseWorkspace({
     unitCost: "",
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("");
-  const [customAllocationNestId, setCustomAllocationNestId] = useState("");
+  const [allocationNestChoice, setAllocationNestChoice] = useState("");
+  const [showCustomAllocationForm, setShowCustomAllocationForm] = useState(false);
   const [customAllocationName, setCustomAllocationName] = useState("");
 
   const isFinance = mode === "finance";
@@ -343,6 +344,14 @@ export function QuarterlyExpenseWorkspace({
     data.cycles.find((cycle) => String(cycle.cycle_id) === cycleId) ??
     data.selectedCycle ??
     null;
+  const allocationNestId = data.nests.some(
+    (nest) => String(getNestId(nest)) === allocationNestChoice,
+  )
+    ? allocationNestChoice
+    : "";
+  const selectedAllocationNest = data.nests.find(
+    (nest) => String(getNestId(nest)) === allocationNestId,
+  );
   const quarterMonths = useMemo(() => {
     if (!selectedCycle) return [] as Array<{ value: string; label: string }>;
     const firstMonth = (Number(selectedCycle.quarter) - 1) * 3;
@@ -502,7 +511,7 @@ export function QuarterlyExpenseWorkspace({
       if (result) {
         form.reset();
         if (action === "save_allocation_bucket" && !values.allocationId) {
-          setCustomAllocationNestId("");
+          setShowCustomAllocationForm(false);
           setCustomAllocationName("");
         }
 
@@ -1189,19 +1198,33 @@ return (
                 Create or select a quarter before setting nest allocations.
               </EmptyState>
             ) : (
-              <div className="space-y-5">
-                {data.nests.map((nest, nestIndex) => {
+              <div className="space-y-4">
+                <div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border border-violet-100 bg-violet-50/60 p-4">
+                  <Field label="Nest to allocate">
+                    <select className={`${selectClass} min-w-64`} value={allocationNestId} onChange={(event) => { setAllocationNestChoice(event.target.value); setShowCustomAllocationForm(false); setCustomAllocationName(""); }}>
+                      <option value="">Select a nest</option>
+                      {data.nests.map((nest, index) => {
+                        const nestId = getNestId(nest);
+                        if (nestId === null) return null;
+                        return <option key={`allocation-nest-option-${String(nestId)}-${index}`} value={String(nestId)}>{getNestLabel(nest)}</option>;
+                      })}
+                    </select>
+                  </Field>
+                  <p className="text-sm text-slate-600">Choose one nest to view and update its monthly budget categories.</p>
+                </div>
+                {selectedAllocationNest ? (() => {
+                  const nest = selectedAllocationNest;
                   const nestId = getNestId(nest);
                   if (nestId === null) return null;
                   const buckets = data.allocationBuckets.filter((bucket) => String(bucket.nest_id) === String(nestId));
                   return (
-                    <div key={`allocation-builder-${String(nestId)}-${nestIndex}`} className="rounded-2xl border border-slate-200 p-4">
+                    <div key={`allocation-builder-${String(nestId)}`} className="rounded-2xl border border-slate-200 p-4">
                       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
                         <div>
                           <h3 className="font-bold text-slate-950">{getNestLabel(nest)}</h3>
                           <p className="mt-1 text-xs text-slate-500">Quarter total: {money(currentAllocations.find((row) => String(row.nest_id) === String(nestId))?.allocation_amount, currency)}</p>
                         </div>
-                        <button type="button" className={buttonSecondary} disabled={!canEditCycle} onClick={() => { setCustomAllocationNestId(String(nestId)); setCustomAllocationName(""); }}>Add budget category</button>
+                        <button type="button" className={buttonSecondary} disabled={!canEditCycle} onClick={() => { setShowCustomAllocationForm(true); setCustomAllocationName(""); }}>Add budget category</button>
                       </div>
                       <div className="space-y-3">
                         {buckets.map((bucket, bucketIndex) => {
@@ -1241,7 +1264,7 @@ return (
                           );
                         })}
                       </div>
-                      {customAllocationNestId === String(nestId) && (
+                      {showCustomAllocationForm && (
                         <form className="mt-4 flex flex-wrap items-end gap-3 rounded-xl border border-violet-200 bg-violet-50 p-3" onSubmit={handleForm("save_allocation_bucket", () => ({
                           nestId,
                           allocationKey: `custom_${Date.now().toString(36)}`,
@@ -1253,12 +1276,12 @@ return (
                             <input className={inputClass} value={customAllocationName} onChange={(event) => setCustomAllocationName(event.target.value)} placeholder="e.g. Generator maintenance" required />
                           </Field>
                           <button className={buttonPrimary} disabled={saving || !canEditCycle}>Add category</button>
-                          <button type="button" className={buttonSecondary} onClick={() => setCustomAllocationNestId("")}>Cancel</button>
+                          <button type="button" className={buttonSecondary} onClick={() => setShowCustomAllocationForm(false)}>Cancel</button>
                         </form>
                       )}
                     </div>
                   );
-                })}
+                })() : <EmptyState>Select a nest to view its allocation categories.</EmptyState>}
               </div>
             )}
           </section>
