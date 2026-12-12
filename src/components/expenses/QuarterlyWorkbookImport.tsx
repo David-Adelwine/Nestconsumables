@@ -121,7 +121,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
     }
   }
 
-  const hasExceptions = Boolean(preview?.nests.some((nest) => nest.reconciliation.some((row) => row.status !== "matched") || nest.rows.some((row) => !row.glCode || !row.spendType || row.amount === null)));
+  const hasExceptions = Boolean(preview && (preview.source.periodWarnings.length > 0 || preview.nests.some((nest) => nest.reconciliation.some((row) => row.status !== "matched") || nest.rows.some((row) => !row.glCode || !row.spendType || row.amount === null))));
   const hasMissingMappings = Boolean(preview?.nests.some((nest) => nest.rows.some((row) => row.isOrderable && !mapping[lineKey(nest.nestId, row.sourceRow)] && !row.itemId)));
   const monthlyTotalsValid = Boolean(preview?.nests.every((nest) => nest.allocations.every((allocation) => {
     const values = months[monthKey(nest.nestId, allocation.key)] ?? allocation.monthlyAmounts;
