@@ -285,7 +285,8 @@ function buildNestPreview(
       isOrderable,
       warnings: [
         ...(line.isPurchase && !isOrderable ? ["Quantity is zero; this source row will not be sent as a purchase line."] : []),
-        ...(isOrderable && !item ? ["Map this purchase line to an active stock item."] : []),
+        ...(isOrderable && !item && cycle.status === "open" ? ["Map this purchase line to an active stock item before importing this open quarter."] : []),
+        ...(isOrderable && !item && cycle.status !== "open" ? ["This unmapped purchase line is retained for historical analysis and cannot be sent to the nest."] : []),
         ...(inferredAmount === null ? ["No planned amount or usable unit cost was found."] : []),
         ...(!line.glCode ? ["GL/category mapping is missing."] : []),
         ...(!line.spendType ? ["Spend type is missing."] : []),
@@ -337,7 +338,8 @@ function buildNestPreview(
   const warnings: string[] = [];
   if (!summary.sheetName) warnings.push("No financial summary tab was found; detail totals cannot be reconciled.");
   if (reconciliation.some((row) => row.status !== "matched")) warnings.push("At least one spend type needs reconciliation or an acknowledged exception.");
-  if (missingMappings.length) warnings.push(`${missingMappings.length} purchase line(s) need catalog item mappings.`);
+  if (missingMappings.length && cycle.status === "open") warnings.push(`${missingMappings.length} purchase line(s) need catalog item mappings.`);
+  if (missingMappings.length && cycle.status !== "open") warnings.push(`${missingMappings.length} purchase line(s) are unmapped and will be kept as historical analysis only.`);
   if (allocations.length) warnings.push("The source has quarter totals only. Review and confirm the monthly allocation split.");
   return {
     nestId: nest.nest_id,
@@ -355,7 +357,7 @@ function buildNestPreview(
     reconciliation,
     warnings,
     missingMappings,
-    canImport: sourcePeriod.length > 0 && rows.length > 0 && missingMappings.length === 0,
+    canImport: sourcePeriod.length > 0 && rows.length > 0 && (cycle.status !== "open" || missingMappings.length === 0),
   };
 }
 
@@ -592,7 +594,7 @@ export async function POST(request: Request) {
       });
     }
 
-    if (nestPreviews.some((nest) => nest.missingMappings.length)) {
+    if (nestPreviews.some((nest) => nest.cycleStatus === "open" && nest.missingMappings.length)) {
       return jsonError("Map every positive-quantity purchase line to an active catalog item before importing.", 422);
     }
     const acknowledge = form.get("acknowledgeReconciliation") === "true";
