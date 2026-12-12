@@ -1105,8 +1105,7 @@ return (
           onChange={(event) => {
             setCountry(event.target.value);
             setCycleId("");
-            setAnalysisNestFilter("all");
-            setAnalysisCategoryFilter("all");
+            setFinanceSpendCategoryFilter("all");
           }}
         >
           <option value="">Select a country</option>
@@ -1133,8 +1132,7 @@ return (
           value={cycleId}
           onChange={(event) => {
             setCycleId(event.target.value);
-            setAnalysisNestFilter("all");
-            setAnalysisCategoryFilter("all");
+            setFinanceSpendCategoryFilter("all");
           }}
         >
           <option value="">Select a quarter</option>
