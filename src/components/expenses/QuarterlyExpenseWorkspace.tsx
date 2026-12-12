@@ -334,6 +334,8 @@ export function QuarterlyExpenseWorkspace({
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("");
   const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState("");
+  const [analysisNestFilter, setAnalysisNestFilter] = useState("all");
+  const [analysisCategoryFilter, setAnalysisCategoryFilter] = useState("all");
   const [allocationNestChoice, setAllocationNestChoice] = useState("");
   const [showCustomAllocationForm, setShowCustomAllocationForm] = useState(false);
   const [customAllocationName, setCustomAllocationName] = useState("");
@@ -703,6 +705,102 @@ export function QuarterlyExpenseWorkspace({
     });
   }, [currentBudgetLines, cycleEntries]);
 
+  const expenseAnalysisRows = useMemo(() => {
+    const rows = new Map<string, {
+      nestId: string;
+      category: string;
+      allocation: number;
+      planned: number;
+      recorded: number;
+    }>();
+    const bucketsById = new Map<string, Row>();
+    const bucketByImportedCategory = new Map<string, string>();
+    const slug = (value: unknown) => text(value, "unmapped-gl")
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "");
+    const importedCategoryKey = (nestId: unknown, glCode: unknown, category: unknown) =>
+      `${String(nestId)}:workbook:${slug(glCode)}:${slug(category)}`;
+    const rowFor = (nestId: unknown, category: string, keySuffix: string) => {
+      const id = String(nestId ?? "");
+      const key = `${id}:${keySuffix}`;
+      let row = rows.get(key);
+      if (!row) {
+        row = { nestId: id, category, allocation: 0, planned: 0, recorded: 0 };
+        rows.set(key, row);
+      }
+      return row;
+    };
+
+    for (const bucket of data.allocationBuckets) {
+      const nestId = String(bucket.nest_id ?? "");
+      const allocationId = String(bucket.allocation_id ?? "");
+      const category = text(bucket.allocation_name, "Uncategorised");
+      bucketsById.set(allocationId, bucket);
+      bucketByImportedCategory.set(
+        `${nestId}:${String(bucket.allocation_key ?? "")}`,
+        allocationId,
+      );
+      const row = rowFor(nestId, category, allocationId);
+      row.allocation = data.monthlyAllocations
+        .filter((month) => String(month.allocation_id) === allocationId)
+        .reduce((sum, month) => sum + numberValue(month.allocated_amount), 0);
+    }
+
+    for (const line of data.planLines) {
+      const nestId = String(line.nest_id ?? "");
+      const categoryName = `${text(line.gl_code, "Unmapped GL")} · ${text(line.category || line.expense_type, "Uncategorised")}`;
+      const categoryKey = importedCategoryKey(nestId, line.gl_code, line.category || line.expense_type);
+      const allocationId = bucketByImportedCategory.get(categoryKey);
+      const row = allocationId
+        ? rowFor(nestId, text(bucketsById.get(allocationId)?.allocation_name, categoryName), allocationId)
+        : rowFor(nestId, categoryName, `plan:${categoryKey}`);
+      row.planned += numberValue(line.planned_amount);
+    }
+
+    for (const entry of cycleEntries) {
+      if (["rejected", "cancelled"].includes(String(entry.status))) continue;
+      const nestId = String(entry.nest_id ?? "");
+      const allocationId = String(entry.allocation_id ?? "");
+      const bucket = bucketsById.get(allocationId);
+      const categoryName = bucket
+        ? text(bucket.allocation_name, "Uncategorised")
+        : `${text(entry.gl_code, "Unmapped GL")} · ${text(entry.category || entry.expense_type || entry.summary_group, "Uncategorised")}`;
+      const categoryKey = importedCategoryKey(nestId, entry.gl_code, entry.category || entry.expense_type);
+      const importedAllocationId = bucketByImportedCategory.get(categoryKey);
+      const suffix = bucket
+        ? allocationId
+        : importedAllocationId ?? `entry:${categoryKey}`;
+      const row = rowFor(nestId, categoryName, suffix);
+      row.recorded += numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost);
+    }
+
+    const nestLabel = (nestId: string) => {
+      const nest = data.nests.find((item) => String(getNestId(item)) === nestId);
+      return nest ? getNestLabel(nest) : nestId;
+    };
+    return [...rows.values()].sort((a, b) =>
+      nestLabel(a.nestId).localeCompare(nestLabel(b.nestId)) || a.category.localeCompare(b.category),
+    );
+  }, [data.allocationBuckets, data.monthlyAllocations, data.planLines, cycleEntries, data.nests]);
+
+  const analysisCategories = useMemo(
+    () => [...new Set(expenseAnalysisRows.map((row) => row.category))].sort((a, b) => a.localeCompare(b)),
+    [expenseAnalysisRows],
+  );
+  const filteredExpenseAnalysisRows = expenseAnalysisRows.filter((row) =>
+    (analysisNestFilter === "all" || row.nestId === analysisNestFilter) &&
+    (analysisCategoryFilter === "all" || row.category === analysisCategoryFilter),
+  );
+  const filteredAnalysisTotals = filteredExpenseAnalysisRows.reduce(
+    (totals, row) => ({
+      allocation: totals.allocation + row.allocation,
+      planned: totals.planned + row.planned,
+      recorded: totals.recorded + row.recorded,
+    }),
+    { allocation: 0, planned: 0, recorded: 0 },
+  );
+
   function nestName(nestId: unknown) {
     const nest = data.nests.find(
       (item) => String(getNestId(item)) === String(nestId),
@@ -1058,6 +1156,8 @@ return (
           onChange={(event) => {
             setCountry(event.target.value);
             setCycleId("");
+            setAnalysisNestFilter("all");
+            setAnalysisCategoryFilter("all");
           }}
         >
           <option value="">Select a country</option>
@@ -1082,7 +1182,11 @@ return (
         <select
           className={selectClass}
           value={cycleId}
-          onChange={(event) => setCycleId(event.target.value)}
+          onChange={(event) => {
+            setCycleId(event.target.value);
+            setAnalysisNestFilter("all");
+            setAnalysisCategoryFilter("all");
+          }}
         >
           <option value="">Select a quarter</option>
           {data.cycles.map((cycle, index) => (
@@ -1483,6 +1587,76 @@ return (
             )}
           </div>
         </section>
+
+        {isFinance && selectedCycle && (
+          <section className="overflow-hidden rounded-2xl border border-violet-200 bg-white shadow-sm">
+            <div className="border-b border-violet-100 bg-gradient-to-r from-violet-50/80 to-white p-5 sm:p-6">
+              <SectionHeading
+                eyebrow="Quarter workbook analysis"
+                title="Expenses by nest and category"
+                description="Compare imported quarter allocations and workbook plan detail with expenses recorded in Activities & expenses. Historical quarters remain available for analysis even when no actuals were entered."
+              />
+              <div className="mt-4 grid gap-3 sm:grid-cols-2">
+                <Field label="Nest">
+                  <select className={selectClass} value={analysisNestFilter} onChange={(event) => setAnalysisNestFilter(event.target.value)}>
+                    <option value="all">All nests</option>
+                    {data.nests.map((nest, index) => {
+                      const nestId = String(getNestId(nest) ?? "");
+                      return <option key={`analysis-nest-${nestId}-${index}`} value={nestId}>{nestName(nestId)}</option>;
+                    })}
+                  </select>
+                </Field>
+                <Field label="Expense category">
+                  <select className={selectClass} value={analysisCategoryFilter} onChange={(event) => setAnalysisCategoryFilter(event.target.value)}>
+                    <option value="all">All categories</option>
+                    {analysisCategories.map((category) => <option key={category} value={category}>{category}</option>)}
+                  </select>
+                </Field>
+              </div>
+              <div className="mt-4 grid gap-3 sm:grid-cols-3">
+                <Card title="Quarter allocation" value={money(filteredAnalysisTotals.allocation, currency)} detail="Budget assigned to the filtered nests and categories" />
+                <Card title="Workbook plan" value={money(filteredAnalysisTotals.planned, currency)} detail="Planned detail imported from the consolidated sheet" accent="blue" />
+                <Card title="Recorded expenses" value={money(filteredAnalysisTotals.recorded, currency)} detail="Submitted activity expenses, excluding rejected or cancelled entries" accent="amber" />
+              </div>
+            </div>
+            {filteredExpenseAnalysisRows.length ? (
+              <TableWrap>
+                <table className="min-w-[900px] w-full border-collapse text-sm">
+                  <thead className="bg-violet-50/60 text-left text-xs font-bold uppercase tracking-wide text-slate-600">
+                    <tr>
+                      <Th>Nest</Th>
+                      <Th>Expense category / GL</Th>
+                      <Th>Quarter allocation</Th>
+                      <Th>Workbook plan</Th>
+                      <Th>Recorded expenses</Th>
+                      <Th>Remaining allocation</Th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {filteredExpenseAnalysisRows.map((row, index) => {
+                      const remaining = row.allocation - row.recorded;
+                      return (
+                        <tr key={`${row.nestId}-${row.category}-${index}`} className="border-t border-slate-100 hover:bg-violet-50/40">
+                          <Td className="font-semibold text-slate-900">{nestName(row.nestId)}</Td>
+                          <Td>{row.category}</Td>
+                          <Td>{money(row.allocation, currency)}</Td>
+                          <Td>{money(row.planned, currency)}</Td>
+                          <Td>{money(row.recorded, currency)}</Td>
+                          <Td className={remaining < 0 ? "font-bold text-rose-700" : "font-bold text-emerald-700"}>{money(remaining, currency)}</Td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </TableWrap>
+            ) : (
+              <div className="p-6"><EmptyState>No allocation, workbook plan, or expense rows match these filters for this quarter.</EmptyState></div>
+            )}
+            <div className="border-t border-slate-200 bg-slate-50/70 px-5 py-3 text-xs leading-5 text-slate-600">
+              The workbook plan is not counted as actual spend. Record actual vehicle fuel, generator fuel, and other activities in the quarter’s Activities &amp; expenses tab; those entries appear here against their allocation.
+            </div>
+          </section>
+        )}
 
         {selectedCycle && (
           <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
