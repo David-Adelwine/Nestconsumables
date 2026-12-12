@@ -4,7 +4,6 @@ import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
 import {
-  findNestSheet,
   normalizeWorkbookText,
   parseNestDetailRows,
   parseWorkbookPeriod,
@@ -133,6 +132,40 @@ function rounded(value: number) {
 
 function sourceTabKey(value: string) {
   return normalizeWorkbookText(value).replace(/[^a-z0-9]+/g, "-");
+}
+
+function compactNestKey(value: string) {
+  return normalizeWorkbookText(value).replace(/[^a-z0-9]/g, "");
+}
+
+function nestTabAliases(nest: NestRow) {
+  const country = countryCode(nest.country).toLowerCase();
+  const aliases = new Set<string>();
+  for (const value of [nest.nest_key ?? "", nest.nest_name]) {
+    if (!value) continue;
+    aliases.add(compactNestKey(value));
+    for (const match of value.matchAll(/[a-z]{2,4}[-_\s]?[a-z]{0,2}[-_\s]?\d{1,2}/gi)) {
+      const key = compactNestKey(match[0]);
+      aliases.add(key);
+      const withoutCountry = key.startsWith(country) ? key.slice(country.length) : "";
+      if (/[a-z]/.test(withoutCountry)) aliases.add(withoutCountry);
+    }
+    const trailingNumber = value.match(/(\d{1,2})\s*$/)?.[1];
+    if (trailingNumber && country.length === 2) aliases.add(`${country}${trailingNumber}`);
+  }
+  return aliases;
+}
+
+function matchingNestRecords(sheetName: string, nests: NestRow[]) {
+  const key = compactNestKey(sheetName);
+  return nests.filter((nest) => nestTabAliases(nest).has(key));
+}
+
+function countryForNestTab(tabName: string) {
+  const key = compactNestKey(tabName);
+  if (/^(gh|rw|ci|ke)\d{1,2}$/.test(key)) return key.slice(0, 2).toUpperCase();
+  if (/^(kd|by|cr)\d{1,2}$/.test(key)) return "NG";
+  return null;
 }
 
 function monthOverrideKey(nestId: number, allocationKey: string) {
@@ -297,22 +330,62 @@ export async function POST(request: Request) {
     const sheets = parseXlsxWorkbook(bytes);
     const { data: nestsData, error: nestsError } = await admin
       .from("company_nests")
-      .select("nest_id, nest_key, nest_name, country, is_production_nest")
-      .eq("is_production_nest", true);
+      .select("nest_id, nest_key, nest_name, country, is_production_nest");
     if (nestsError) throw new Error(nestsError.message);
     const africaCountries = new Set(["GH", "RW", "NG", "CI", "KE"]);
-    const africanNests = ((nestsData ?? []) as NestRow[]).filter((nest) => africaCountries.has(countryCode(nest.country)));
-    const matched = africanNests.flatMap((nest) => {
-      const sheet = findNestSheet(sheets, String(nest.nest_key ?? nest.nest_name)) ?? findNestSheet(sheets, nest.nest_name);
-      return sheet ? [{ nest, sheet }] : [];
-    });
+    const allAfricanNests = ((nestsData ?? []) as NestRow[]).filter((nest) => africaCountries.has(countryCode(nest.country)));
+    const africanNests = allAfricanNests.filter((nest) => nest.is_production_nest);
+    const sheetAssignments = sheets.flatMap((sheet) =>
+      matchingNestRecords(sheet.name, africanNests).map((nest) => ({ nest, sheet })),
+    );
+    const assignmentsBySheet = new Map<string, typeof sheetAssignments>();
+    for (const assignment of sheetAssignments) {
+      const current = assignmentsBySheet.get(assignment.sheet.name) ?? [];
+      current.push(assignment);
+      assignmentsBySheet.set(assignment.sheet.name, current);
+    }
+    const ambiguousSheetAssignments = [...assignmentsBySheet.entries()]
+      .filter(([, assignments]) => new Set(assignments.map(({ nest }) => nest.nest_id)).size > 1);
+    if (ambiguousSheetAssignments.length) {
+      const descriptions = ambiguousSheetAssignments.map(([sheetName, assignments]) =>
+        `${sheetName} (${assignments.map(({ nest }) => `${nest.nest_key ?? nest.nest_name} · ${nest.nest_name}`).join("; ")})`,
+      );
+      return jsonError(`These workbook tabs match more than one active production nest: ${descriptions.join(" | ")}. Correct the nest identifiers before importing.`, 422, { ambiguousNestTabs: ambiguousSheetAssignments.map(([sheetName]) => sheetName) });
+    }
+
+    const assignmentsByNest = new Map<number, typeof sheetAssignments>();
+    for (const assignment of sheetAssignments) {
+      const current = assignmentsByNest.get(assignment.nest.nest_id) ?? [];
+      current.push(assignment);
+      assignmentsByNest.set(assignment.nest.nest_id, current);
+    }
+    const duplicateNestAliases = [...assignmentsByNest.entries()]
+      .filter(([, assignments]) => new Set(assignments.map(({ sheet }) => sheet.name)).size > 1);
+    if (duplicateNestAliases.length) {
+      const descriptions = duplicateNestAliases.map(([, assignments]) => {
+        const nest = assignments[0].nest;
+        return `${nest.nest_key ?? nest.nest_name} · ${nest.nest_name}: ${assignments.map(({ sheet }) => sheet.name).join(", ")}`;
+      });
+      return jsonError(`More than one workbook tab resolves to the same nest: ${descriptions.join(" | ")}. Keep one source tab for each nest so its lines are imported only once.`, 422, { duplicateNestAliases: duplicateNestAliases.map(([nestId]) => nestId) });
+    }
+
+    const matched = sheetAssignments;
     if (!matched.length) return jsonError("No production nest tabs were recognized in this consolidated workbook.", 422);
     const matchedSheetKeys = new Set(matched.map(({ sheet }) => normalizeWorkbookText(sheet.name).replace(/[^a-z0-9]/g, "")));
     const unmappedNestTabs = sheets
       .map((sheet) => sheet.name)
       .filter((name) => /^[A-Z]{2}[-_\s]?\d{1,2}$/i.test(name.trim()) && !matchedSheetKeys.has(normalizeWorkbookText(name).replace(/[^a-z0-9]/g, "")));
     if (unmappedNestTabs.length) {
-      return jsonError(`These nest tabs do not match an active production nest: ${unmappedNestTabs.join(", ")}. Resolve the nest mapping before importing.`, 422, { unmappedNestTabs });
+      const countries = [...new Set(unmappedNestTabs.map(countryForNestTab).filter((value): value is string => Boolean(value)))];
+      const candidates = countries.map((country) => {
+        const nests = allAfricanNests.filter((nest) => countryCode(nest.country) === country);
+        const labels = nests.map((nest) => `${nest.nest_key || "(no nest key)"} · ${nest.nest_name}${nest.is_production_nest ? " (active)" : " (not active for production)"}`);
+        return `${country}: ${labels.length ? labels.join("; ") : "no nest records found"}`;
+      });
+      const mappingHint = candidates.length
+        ? ` Nest records in those countries: ${candidates.join(" | ")}.`
+        : " Check that these nests exist in company_nests and are marked as production nests.";
+      return jsonError(`These workbook tabs do not match an active production nest: ${unmappedNestTabs.join(", ")}.${mappingHint} Workbook tabs are matched using nest_key or a nest code in the nest name; inactive or missing nests must be corrected in the nest setup before importing.`, 422, { unmappedNestTabs, nestCountries: countries });
     }
 
     const recognizedSheetNames = matched.map(({ sheet }) => sheet.name);
