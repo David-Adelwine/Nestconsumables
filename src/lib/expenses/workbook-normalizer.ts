@@ -62,6 +62,89 @@ export function parseWorkbookPeriod(sheets: XlsxSheet[], nestSheetNames?: string
   return [...candidates];
 }
 
+function periodsFromRows(rows: XlsxRow[]) {
+  const candidates = new Set<string>();
+  const patterns = [
+    /\bQ\s*([1-4])\s*[-,/ ]?\s*(20\d{2})\b/gi,
+    /\b(20\d{2})\s*[-,/ ]?\s*Q\s*([1-4])\b/gi,
+  ];
+  for (const row of rows) {
+    const text = row.cells.filter(Boolean).join(" ");
+    for (const pattern of patterns) {
+      for (const match of text.matchAll(pattern)) {
+        const quarter = pattern.source.startsWith("\\bQ") ? match[1] : match[2];
+        const year = pattern.source.startsWith("\\bQ") ? match[2] : match[1];
+        candidates.add(`${year}-Q${quarter}`);
+      }
+    }
+  }
+  return [...candidates];
+}
+
+function periodsFromText(text: string) {
+  return periodsFromRows([{ rowNumber: 1, cells: [text] }]);
+}
+
+export type WorkbookPeriodResolution = {
+  period: string | null;
+  source: string | null;
+  candidates: string[];
+  conflictSource: "financial summary" | "workbook file name" | "nest tabs" | null;
+  tabPeriods: Array<{ sheetName: string; periods: string[] }>;
+  warnings: string[];
+};
+
+export function resolveWorkbookPeriod(
+  sheets: XlsxSheet[],
+  nestSheetNames: string[],
+  fileName: string,
+): WorkbookPeriodResolution {
+  const allowedNestNames = new Set(nestSheetNames.map(normalizeWorkbookText));
+  const tabPeriods = sheets
+    .filter((sheet) => allowedNestNames.has(normalizeWorkbookText(sheet.name)))
+    .map((sheet) => ({ sheetName: sheet.name, periods: periodsFromRows(sheet.rows.slice(0, 14)) }));
+  const summarySheets = sheets.filter((sheet) => /financial summary/i.test(sheet.name));
+  const summaryPeriods = [...new Set(summarySheets.flatMap((sheet) => periodsFromRows(sheet.rows.slice(0, 14))))];
+  const filePeriods = periodsFromText(fileName);
+  const nestPeriods = [...new Set(tabPeriods.flatMap(({ periods }) => periods))];
+
+  let period: string | null = null;
+  let source: string | null = null;
+  let candidates: string[] = [];
+  let conflictSource: WorkbookPeriodResolution["conflictSource"] = null;
+
+  if (summaryPeriods.length > 1) {
+    candidates = summaryPeriods;
+    conflictSource = "financial summary";
+  } else if (summaryPeriods.length === 1) {
+    [period] = summaryPeriods;
+    source = summarySheets.find((sheet) => periodsFromRows(sheet.rows.slice(0, 14)).includes(period!))?.name ?? "financial summary";
+  } else if (filePeriods.length > 1) {
+    candidates = filePeriods;
+    conflictSource = "workbook file name";
+  } else if (filePeriods.length === 1) {
+    [period] = filePeriods;
+    source = "workbook file name";
+  } else if (nestPeriods.length > 1) {
+    candidates = nestPeriods;
+    conflictSource = "nest tabs";
+  } else if (nestPeriods.length === 1) {
+    [period] = nestPeriods;
+    source = "nest tabs";
+  }
+
+  const warnings = period
+    ? tabPeriods
+      .filter(({ periods }) => periods.some((tabPeriod) => tabPeriod !== period))
+      .map(({ sheetName, periods }) => `${sheetName}: tab label ${periods.join(", ")} differs from the consolidated period ${period}; the consolidated period will be used.`)
+    : [];
+  if (period && source !== "workbook file name" && filePeriods.some((filePeriod) => filePeriod !== period)) {
+    warnings.push(`Workbook file name indicates ${filePeriods.join(", ")}; the consolidated period ${period} from ${source} will be used.`);
+  }
+
+  return { period, source, candidates, conflictSource, tabPeriods, warnings };
+}
+
 function findHeaderIndexes(cells: string[]) {
   const normalized = cells.map(normalizeWorkbookText);
   const find = (...labels: string[]) =>

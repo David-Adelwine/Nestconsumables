@@ -6,7 +6,7 @@ import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
 import {
   normalizeWorkbookText,
   parseNestDetailRows,
-  parseWorkbookPeriod,
+  resolveWorkbookPeriod,
   readSummaryTotals,
 } from "@/lib/expenses/workbook-normalizer";
 import { parseXlsxWorkbook, workbookSha256, type XlsxSheet } from "@/lib/expenses/xlsx-reader";
@@ -389,15 +389,21 @@ export async function POST(request: Request) {
     }
 
     const recognizedSheetNames = matched.map(({ sheet }) => sheet.name);
-    const periods = parseWorkbookPeriod(sheets, recognizedSheetNames);
-    if (periods.length !== 1) {
-      return jsonError(
-        periods.length ? `The workbook contains ambiguous quarter periods: ${periods.join(", ")}.` : "The quarter and year could not be identified from the nest tabs.",
-        422,
-        { periods, recognizedNestTabs: recognizedSheetNames },
-      );
+    const periodResolution = resolveWorkbookPeriod(sheets, recognizedSheetNames, upload.name);
+    if (!periodResolution.period) {
+      const sourceLabel = periodResolution.conflictSource ?? "workbook";
+      const message = periodResolution.candidates.length
+        ? `The ${sourceLabel} contains conflicting quarter periods: ${periodResolution.candidates.join(", ")}.`
+        : "The quarter and year could not be identified from the workbook's summary, file name, or nest tabs.";
+      return jsonError(message, 422, {
+        periods: periodResolution.candidates,
+        conflictSource: periodResolution.conflictSource,
+        recognizedNestTabs: recognizedSheetNames,
+      });
     }
-    const periodMatch = periods[0].match(/^(20\d{2})-Q([1-4])$/);
+    const period = periodResolution.period;
+    const periodWarnings = periodResolution.warnings;
+    const periodMatch = period.match(/^(20\d{2})-Q([1-4])$/);
     if (!periodMatch) return jsonError("The workbook period could not be normalized.", 422);
     const fiscalYear = Number(periodMatch[1]);
     const quarter = Number(periodMatch[2]);
@@ -433,7 +439,7 @@ export async function POST(request: Request) {
     const cycleByCountry = new Map(cycles.map((cycle) => [countryCode(cycle.country), cycle]));
     const missingCycles = countries.filter((country) => !cycleByCountry.has(country));
     if (missingCycles.length) {
-      return jsonError(`Create and open ${periods[0]} in every country represented in this workbook before importing. Missing open quarter(s): ${missingCycles.join(", ")}.`, 409, { missingCycles, period: periods[0] });
+      return jsonError(`Create and open ${period} in every country represented in this workbook before importing. Missing open quarter(s): ${missingCycles.join(", ")}.`, 409, { missingCycles, period });
     }
 
     const countryCurrency = new Map<string, string>();
@@ -486,7 +492,7 @@ export async function POST(request: Request) {
           currency_code: item.currency_code,
           is_active: item.is_active,
         }));
-      return buildNestPreview(sheets, sheet, nest, cycle, periods[0], currency, items, lineMappings, monthOverrides);
+      return buildNestPreview(sheets, sheet, nest, cycle, period, currency, items, lineMappings, monthOverrides);
     });
     const plannedTotalsByCurrency = Object.fromEntries([...new Set(nestPreviews.map((nest) => nest.currencyCode))].map((currency) => [
       currency,
@@ -495,7 +501,14 @@ export async function POST(request: Request) {
 
     if (mode === "preview") {
       return NextResponse.json({
-        source: { fileName: upload.name, fileHash, period: periods[0], summarySheet: sheets.find((sheet) => /financial summary/i.test(sheet.name))?.name ?? null },
+        source: {
+          fileName: upload.name,
+          fileHash,
+          period,
+          periodSource: periodResolution.source,
+          periodWarnings: periodResolution.warnings,
+          summarySheet: sheets.find((sheet) => /financial summary/i.test(sheet.name))?.name ?? null,
+        },
         nestCount: nestPreviews.length,
         totalLines: nestPreviews.reduce((sum, nest) => sum + nest.rows.length, 0),
         plannedTotalsByCurrency,
@@ -508,11 +521,11 @@ export async function POST(request: Request) {
       return jsonError("Map every positive-quantity purchase line to an active catalog item before importing.", 422);
     }
     const acknowledge = form.get("acknowledgeReconciliation") === "true";
-    const hasExceptions = nestPreviews.some((nest) =>
+    const hasExceptions = periodWarnings.length > 0 || nestPreviews.some((nest) =>
       nest.reconciliation.some((row) => row.status !== "matched") ||
       nest.rows.some((row) => !row.glCode || !row.spendType || row.amount === null),
     );
-    if (hasExceptions && !acknowledge) return jsonError("Review and acknowledge the reconciliation or source-row exceptions before importing.", 422);
+    if (hasExceptions && !acknowledge) return jsonError("Review and acknowledge the period-label, reconciliation, or source-row exceptions before importing.", 422);
     if (form.get("monthlySplitConfirmed") !== "true") return jsonError("Confirm the monthly category splits before importing.", 422);
     const invalidSplit = nestPreviews.flatMap((nest) => nest.allocations.map((allocation) => ({ nest, allocation }))).find(({ allocation }) => {
       const values = allocation.monthlyAmounts;
@@ -525,7 +538,7 @@ export async function POST(request: Request) {
     const totalLines = nestPreviews.reduce((sum, nest) => sum + nest.rows.length, 0);
     const { error: batchInsertError } = await admin.from("app_expense_workbook_batches").insert({
       batch_id: importBatchId,
-      source_period: periods[0],
+      source_period: period,
       original_file_name: upload.name,
       file_sha256: fileHash,
       nest_count: nestPreviews.length,
@@ -533,6 +546,8 @@ export async function POST(request: Request) {
       planned_totals_by_currency: plannedTotalsByCurrency,
       reconciliation: {
         nests: nestPreviews.map((nest) => ({ nestId: nest.nestId, country: nest.country, sourceSheet: nest.sourceSheet, reconciliation: nest.reconciliation })),
+        periodSource: periodResolution.source,
+        periodWarnings,
         plannedTotalsByCurrency,
         acknowledged: acknowledge,
       },
@@ -550,7 +565,7 @@ export async function POST(request: Request) {
           cycle_id: nestPreview.cycleId,
           nest_id: nestPreview.nestId,
           country: nestPreview.country,
-          source_period: periods[0],
+          source_period: period,
           source_sheet: nestPreview.sourceSheet,
           original_file_name: upload.name,
           file_sha256: fileHash,
@@ -560,6 +575,7 @@ export async function POST(request: Request) {
           reconciliation: {
             rows: nestPreview.reconciliation,
             warnings: nestPreview.warnings,
+            periodWarnings: periodWarnings.filter((warning) => warning.startsWith(`${nestPreview.sourceSheet}:`)),
             rowExceptions: nestPreview.rows.flatMap((row) => row.warnings.length ? [{ sourceSheet: row.sourceSheet, sourceRow: row.sourceRow, description: row.description, reasons: row.warnings }] : []),
             acknowledged: acknowledge,
           },
@@ -634,7 +650,7 @@ export async function POST(request: Request) {
         const { error: refreshError } = await userSupabase.rpc("app_refresh_nest_quarter_allocation", { p_cycle_id: target.cycleId, p_nest_id: target.nestId });
         if (refreshError) throw new Error(refreshError.message);
       }
-      return NextResponse.json({ imported: true, batchId: importBatchId, nestCount: nestPreviews.length, lineCount: totalLines, plannedTotalsByCurrency, sourcePeriod: periods[0] }, { status: 201 });
+      return NextResponse.json({ imported: true, batchId: importBatchId, nestCount: nestPreviews.length, lineCount: totalLines, plannedTotalsByCurrency, sourcePeriod: period, periodWarnings }, { status: 201 });
     } catch (error) {
       await admin.from("app_expense_workbook_batches").delete().eq("batch_id", importBatchId);
       for (const target of affectedNests) {

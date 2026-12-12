@@ -48,7 +48,7 @@ type NestPreview = {
   canImport: boolean;
 };
 type Preview = {
-  source: { fileName: string; fileHash: string; period: string; summarySheet: string | null };
+  source: { fileName: string; fileHash: string; period: string; periodSource: string | null; periodWarnings: string[]; summarySheet: string | null };
   nestCount: number;
   totalLines: number;
   plannedTotalsByCurrency: Record<string, number>;
@@ -132,7 +132,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       <div className="mb-4">
         <p className="text-xs font-bold uppercase tracking-[0.14em] text-violet-800">Consolidated workbook · one upload</p>
         <h2 className="mt-1 text-lg font-bold text-slate-950">Import Africa quarterly plans</h2>
-        <p className="mt-1 max-w-4xl text-sm leading-6 text-slate-600">Upload the entire approved workbook once. The app matches each recognized nest tab to its country and open quarter, imports its expense plan and allocations, and makes its purchase lines available on that nest’s Procurement dashboard. Summary tabs are used for reconciliation only.</p>
+        <p className="mt-1 max-w-4xl text-sm leading-6 text-slate-600">Upload the entire approved workbook once. The main financial summary sets the quarter for every nest. Nest tab labels are checked and any stale quarter labels are flagged for review; the approved main-sheet quarter is applied consistently.</p>
       </div>
       <div className="grid gap-3 md:grid-cols-[minmax(16rem,1fr)_auto] md:items-end">
         <label className="grid gap-1 text-xs font-semibold text-slate-700">Consolidated Excel workbook (.xlsx)
@@ -144,7 +144,8 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       {error && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
       {message && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">{message}</p>}
       {preview && <div className="mt-5 space-y-5">
-        <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-xl bg-slate-50 p-3 text-sm"><span><b>File:</b> {preview.source.fileName}</span><span><b>Period:</b> {preview.source.period}</span><span><b>Nests:</b> {preview.nestCount}</span><span><b>Detail rows:</b> {preview.totalLines}</span><span><b>Planned totals:</b> {Object.entries(preview.plannedTotalsByCurrency).map(([currency, amount]) => `${money(amount, currency)}`).join(" · ")}</span><span><b>Summary:</b> {preview.source.summarySheet ?? "Not found"}</span></div>
+        <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-xl bg-slate-50 p-3 text-sm"><span><b>File:</b> {preview.source.fileName}</span><span><b>Period:</b> {preview.source.period}</span><span><b>Period source:</b> {preview.source.periodSource ?? "Not identified"}</span><span><b>Nests:</b> {preview.nestCount}</span><span><b>Detail rows:</b> {preview.totalLines}</span><span><b>Planned totals:</b> {Object.entries(preview.plannedTotalsByCurrency).map(([currency, amount]) => `${money(amount, currency)}`).join(" · ")}</span><span><b>Summary:</b> {preview.source.summarySheet ?? "Not found"}</span></div>
+        {preview.source.periodWarnings.length > 0 && <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"><p className="font-bold">Nest tab quarter labels differ from the consolidated quarter.</p><p className="mt-1">The app will use {preview.source.period} from {preview.source.periodSource} for every nest. Review the affected tabs below and acknowledge this exception before importing.</p><ul className="mt-2 list-disc space-y-1 pl-5">{preview.source.periodWarnings.map((warning) => <li key={warning}>{warning}</li>)}</ul></div>}
         {preview.nests.map((nest) => {
           const mappingCount = nest.rows.filter((row) => row.isOrderable && !(mapping[lineKey(nest.nestId, row.sourceRow)] || row.itemId)).length;
           const nestTotal = nest.rows.reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
@@ -166,7 +167,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
             </div>
           </details>;
         })}
-        {hasExceptions && <label className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={acknowledge} onChange={(event) => setAcknowledge(event.target.checked)} /><span>I reviewed the source-row and reconciliation exceptions across these nests and want them recorded with the import.</span></label>}
+        {hasExceptions && <label className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={acknowledge} onChange={(event) => setAcknowledge(event.target.checked)} /><span>I reviewed the quarter-label, source-row and reconciliation exceptions across these nests and want them recorded with the import.</span></label>}
         <label className="flex gap-2 rounded-lg border border-violet-200 bg-violet-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={monthlySplitConfirmed} onChange={(event) => setMonthlySplitConfirmed(event.target.checked)} /><span>I reviewed the monthly allocation values for all nests. The workbook has quarter totals only; monthly values must match the approved plan.</span></label>
         <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4"><p className="text-xs text-slate-600">This creates nest-specific quarter plans from one workbook. Purchase lines reach stock only after the nest acknowledges receipt.</p><button type="button" disabled={busy || hasMissingMappings || !monthlyTotalsValid || !monthlySplitConfirmed || (hasExceptions && !acknowledge) || !preview.canImport} onClick={() => void request("import")} className="rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Importing all nests…" : `Import for ${preview.nestCount} nests`}</button></div>
       </div>}
