@@ -191,6 +191,7 @@ function sourceTabKey(value: string) {
 }
 
 function compactNestKey(value: string) {
+  // Treat RW3, RW-3, RW_3, and RW 3 as the same nest identifier.
   return normalizeWorkbookText(value).replace(/[^a-z0-9]/g, "");
 }
 
