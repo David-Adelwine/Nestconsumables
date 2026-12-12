@@ -469,7 +469,7 @@ export async function POST(request: Request) {
     const fileHash = workbookSha256(bytes);
     const { data: priorBatch, error: priorBatchError } = await admin
       .from("app_expense_workbook_batches")
-      .select("batch_id, source_period, status, nest_count, line_count, planned_total, imported_at")
+      .select("batch_id, source_period, status, nest_count, line_count, imported_at")
       .eq("file_sha256", fileHash)
       .maybeSingle();
     if (priorBatchError) throw new Error(priorBatchError.message);
