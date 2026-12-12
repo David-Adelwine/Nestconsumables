@@ -1365,6 +1365,49 @@ return (
               <EmptyState>
                 Create or select a quarter before setting nest allocations.
               </EmptyState>
+            ) : !canEditCycle ? (
+              <div className="space-y-4">
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+                  <strong>This quarter is {statusLabel(selectedCycle.status)}.</strong>{" "}
+                  Its imported allocations are shown for review and cannot be rebuilt or changed.
+                  Fuel and other budget categories are populated from the consolidated workbook import.
+                </div>
+                {data.allocationBuckets.length ? (
+                  <TableWrap>
+                    <table className="min-w-[760px] w-full border-collapse text-sm">
+                      <thead className="bg-violet-50/60 text-left text-xs font-bold uppercase tracking-wide text-slate-600">
+                        <tr>
+                          <Th>Nest</Th>
+                          <Th>Budget category</Th>
+                          {quarterMonths.map((month) => <Th key={`closed-month-${month.value}`}>{month.label}</Th>)}
+                          <Th>Quarter total</Th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {data.allocationBuckets.map((bucket, index) => {
+                          const months = quarterMonths.map((month) =>
+                            numberValue(data.monthlyAllocations.find((row) =>
+                              String(row.allocation_id) === String(bucket.allocation_id) &&
+                              String(row.month_start).slice(0, 10) === month.value,
+                            )?.allocated_amount),
+                          );
+                          const total = months.reduce((sum, amount) => sum + amount, 0);
+                          return (
+                            <tr key={`closed-allocation-${bucket.allocation_id}-${index}`} className="border-t border-slate-100">
+                              <Td className="font-semibold text-slate-900">{nestName(bucket.nest_id)}</Td>
+                              <Td>{text(bucket.allocation_name, "Budget category")}</Td>
+                              {months.map((amount, monthIndex) => <Td key={`closed-allocation-month-${bucket.allocation_id}-${monthIndex}`}>{money(amount, currency)}</Td>)}
+                              <Td className="font-bold text-slate-900">{money(total, currency)}</Td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </TableWrap>
+                ) : (
+                  <EmptyState>No imported category allocations are attached to this quarter.</EmptyState>
+                )}
+              </div>
             ) : (
               <div className="space-y-4">
                 <div className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border border-violet-100 bg-violet-50/60 p-4">
@@ -1602,7 +1645,7 @@ return (
               <SectionHeading
                 eyebrow="Quarter workbook analysis"
                 title="Expenses by nest and category"
-                description="Compare imported quarter allocations and workbook plan detail with expenses recorded in Activities & expenses. Historical quarters remain available for analysis even when no actuals were entered."
+                description="Use the country and quarter selectors above, then filter this view by nest or budget category. Compare imported allocations and workbook plan detail with expenses recorded in Activities & expenses."
               />
               <div className="mt-4 grid gap-3 sm:grid-cols-2">
                 <Field label="Nest">
