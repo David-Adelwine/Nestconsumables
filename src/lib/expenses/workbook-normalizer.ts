@@ -35,10 +35,15 @@ export function parseWorkbookAmount(value: unknown): number | null {
   return negative ? -Math.abs(parsed) : parsed;
 }
 
-export function parseWorkbookPeriod(sheets: XlsxSheet[]) {
+export function parseWorkbookPeriod(sheets: XlsxSheet[], nestSheetNames?: string[]) {
   const candidates = new Set<string>();
+  const allowedNames = nestSheetNames
+    ? new Set(nestSheetNames.map((name) => normalizeWorkbookText(name)))
+    : null;
   for (const sheet of sheets) {
-    if (!/^gh\s*[-_ ]?\s*3$/i.test(sheet.name.trim())) continue;
+    if (allowedNames
+      ? !allowedNames.has(normalizeWorkbookText(sheet.name))
+      : !/^gh\s*[-_ ]?\s*3$/i.test(sheet.name.trim())) continue;
     for (const row of sheet.rows.slice(0, 14)) {
       const text = row.cells.filter(Boolean).join(" ");
       const patterns = [

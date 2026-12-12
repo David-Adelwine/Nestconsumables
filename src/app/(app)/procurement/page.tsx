@@ -65,7 +65,6 @@ type DashboardData = {
   nests: Nest[];
   selectedNest: Nest;
   currencyCode: string;
-  openExpenseCycles: Array<{ cycleId: string; label: string; currencyCode: string; fiscalYear: number; quarter: number }>;
   items: CatalogItem[];
   recentRequests: Array<{
     request_id: string;
@@ -499,16 +498,11 @@ export default function ProcurementPage() {
       )}
 
       {data?.workbookImportReady === false && (
-        <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">Quarter workbook imports are not enabled in the database yet. Apply the quarterly workbook import migration to activate the imported purchase cards.</p>
+        <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">Consolidated workbook imports are not enabled in the database yet. Apply both workbook import migrations from supabase/migrations before using this workflow.</p>
       )}
 
       {data && data.workbookImportReady !== false && (
         <QuarterlyWorkbookImport
-          key={`workbook-import-${nestId}`}
-          cycles={data.openExpenseCycles ?? []}
-          nests={data.nests.map((nest) => ({ id: nest.id, code: nest.code, name: nest.name }))}
-          currencyCode={currency}
-          initialNestId={nestId}
           onImported={() => void load(nestId)}
         />
       )}

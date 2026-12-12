@@ -326,23 +326,17 @@ export async function GET(request: Request) {
     }
 
     const admin = createAdminClient();
-    const { data: openCycles, error: cyclesError } = await admin
-      .from("app_expense_cycles")
-      .select("cycle_id, country, fiscal_year, quarter, currency_code, status")
-      .ilike("country", String(nest.country ?? ""))
-      .eq("status", "open")
-      .order("fiscal_year", { ascending: false })
-      .order("quarter", { ascending: false });
-    if (cyclesError) throw new Error(cyclesError.message);
-
     const { data: importData, error: importsError } = await admin
       .from("app_expense_workbook_imports")
       .select("import_id, cycle_id, source_period, source_sheet, original_file_name, currency_code, status, planned_total, imported_at, purchase_request_id")
       .eq("nest_id", nest.nest_id)
       .order("imported_at", { ascending: false })
       .limit(12);
-    const workbookImportReady = !importsError || !["42P01", "42703", "PGRST204", "PGRST205"].includes(importsError.code ?? "");
-    if (importsError && workbookImportReady) throw new Error(importsError.message);
+    const { error: batchTableError } = await admin.from("app_expense_workbook_batches").select("batch_id").limit(1);
+    const missingImportSchemaCodes = ["42P01", "42703", "PGRST204", "PGRST205"];
+    const workbookImportReady = !missingImportSchemaCodes.includes(importsError?.code ?? "") && !missingImportSchemaCodes.includes(batchTableError?.code ?? "");
+    if (importsError && !missingImportSchemaCodes.includes(importsError.code ?? "")) throw new Error(importsError.message);
+    if (batchTableError && !missingImportSchemaCodes.includes(batchTableError.code ?? "")) throw new Error(batchTableError.message);
     const imports = (importsError ? [] : importData ?? []) as ImportedRequestRow[];
     const importIds = (imports ?? []).map((row) => row.import_id);
     let importedPlanLines: ImportedPlanLineRow[] = [];
@@ -388,13 +382,6 @@ export async function GET(request: Request) {
           country: nest.country,
         },
         currencyCode,
-        openExpenseCycles: (openCycles ?? []).map((cycle) => ({
-          cycleId: String(cycle.cycle_id),
-          label: `${cycle.fiscal_year} · Q${cycle.quarter}`,
-          currencyCode: String(cycle.currency_code ?? currencyCode),
-          fiscalYear: Number(cycle.fiscal_year),
-          quarter: Number(cycle.quarter),
-        })),
         items: items.map((item) => {
           const stock = stockByItem.get(item.item_id);
 
