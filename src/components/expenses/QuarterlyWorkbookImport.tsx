@@ -59,6 +59,7 @@ type Preview = {
 };
 type QuarterSetup = {
   period: string;
+  isPastQuarter: boolean;
   missingCycles: string[];
   openCycleIds: Record<string, string>;
 };
@@ -112,7 +113,11 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
             ? Object.fromEntries(Object.entries(result.openPastQuarterCycleIds).map(([country, cycleId]) => [country, String(cycleId)]))
             : {};
           if (missingCycles.length || Object.keys(openCycleIds).length) {
-            setQuarterSetup({ period: String(result.period), missingCycles, openCycleIds });
+            const periodMatch = String(result.period).match(/^(20\d{2})-Q([1-4])$/);
+            const isPastQuarter = periodMatch
+              ? Date.UTC(Number(periodMatch[1]), Number(periodMatch[2]) * 3, 1) <= Date.now()
+              : false;
+            setQuarterSetup({ period: String(result.period), isPastQuarter, missingCycles, openCycleIds });
           }
         }
         throw new Error(result.error ?? "Workbook processing failed.");
@@ -209,11 +214,13 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
   }
 
   const hasExceptions = Boolean(preview && (preview.source.periodWarnings.length > 0 || preview.nests.some((nest) => nest.reconciliation.some((row) => row.status !== "matched") || nest.rows.some((row) => !row.glCode || !row.spendType || row.amount === null))));
-  const hasMissingMappings = Boolean(preview?.nests.some((nest) => nest.rows.some((row) => row.isOrderable && !mapping[lineKey(nest.nestId, row.sourceRow)] && !row.itemId)));
+  const missingMappingCount = preview?.nests.reduce((total, nest) => total + nest.rows.filter((row) => row.isOrderable && !mapping[lineKey(nest.nestId, row.sourceRow)] && !row.itemId).length, 0) ?? 0;
+  const hasMissingMappings = missingMappingCount > 0;
   const monthlyTotalsValid = Boolean(preview?.nests.every((nest) => nest.allocations.every((allocation) => {
     const values = months[monthKey(nest.nestId, allocation.key)] ?? allocation.monthlyAmounts;
     return values.length === 3 && values.every((value) => Number.isFinite(Number(value)) && Number(value) >= 0) && Math.abs(values.reduce((sum, value) => sum + Number(value), 0) - allocation.quarterlyAmount) < 0.011;
   })));
+  const canSubmitImport = Boolean(preview && preview.nestCount > 0 && preview.totalLines > 0 && !hasMissingMappings && monthlyTotalsValid && monthlySplitConfirmed && (!hasExceptions || acknowledge));
   return (
     <section className="rounded-2xl border border-violet-200 bg-white p-5 shadow-sm">
       <div className="mb-4">
@@ -229,7 +236,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       </div>
       <p className="mt-2 text-xs text-slate-500">Create the matching quarterly expense workspaces first. The workbook attaches each nest to its country’s quarter for the period shown above. Open quarters feed allocations into Activities &amp; Expenses; closed or approved quarters are historical-only. The uploader needs Procurement or Business Ops access in every represented country.</p>
       {error && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
-      {quarterSetup && <div className="mt-4 rounded-xl border border-violet-200 bg-violet-50 p-4 text-sm text-violet-950"><p className="font-bold">Prepare quarterly expense workspaces for {quarterSetup.period}</p><p className="mt-1">{quarterSetup.missingCycles.length ? `Create missing country quarters: ${quarterSetup.missingCycles.join(", ")}.` : `Close the ended quarters in ${Object.keys(quarterSetup.openCycleIds).join(", ")} for historical-only use.`} {Date.UTC(Number(quarterSetup.period.slice(0, 4)), Number(quarterSetup.period.slice(-1)) * 3, 1) <= Date.now() && "Ended quarters will be closed so no new activities or purchases can be recorded."}</p><button type="button" disabled={busy} onClick={() => void prepareQuarterWorkspaces()} className="mt-3 rounded-lg bg-violet-800 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Preparing quarters…" : "Prepare quarters and continue"}</button></div>}
+      {quarterSetup && <div className="mt-4 rounded-xl border border-violet-200 bg-violet-50 p-4 text-sm text-violet-950"><p className="font-bold">Prepare quarterly expense workspaces for {quarterSetup.period}</p><p className="mt-1">{quarterSetup.missingCycles.length ? `Create missing country quarters: ${quarterSetup.missingCycles.join(", ")}.` : `Close the ended quarters in ${Object.keys(quarterSetup.openCycleIds).join(", ")} for historical-only use.`} {quarterSetup.isPastQuarter && "Ended quarters will be closed so no new activities or purchases can be recorded."}</p><button type="button" disabled={busy} onClick={() => void prepareQuarterWorkspaces()} className="mt-3 rounded-lg bg-violet-800 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Preparing quarters…" : "Prepare quarters and continue"}</button></div>}
       {message && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">{message}</p>}
       {preview && <div className="mt-5 space-y-5">
         <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-xl bg-slate-50 p-3 text-sm"><span><b>File:</b> {preview.source.fileName}</span><span><b>Period:</b> {preview.source.period}</span><span><b>Period source:</b> {preview.source.periodSource ?? "Not identified"}</span><span><b>Nests:</b> {preview.nestCount}</span><span><b>Detail rows:</b> {preview.totalLines}</span><span><b>Planned totals:</b> {Object.entries(preview.plannedTotalsByCurrency).map(([currency, amount]) => `${money(amount, currency)}`).join(" · ")}</span><span><b>Summary:</b> {preview.source.summarySheet ?? "Not found"}</span></div>
@@ -257,7 +264,9 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
         })}
         {hasExceptions && <label className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={acknowledge} onChange={(event) => setAcknowledge(event.target.checked)} /><span>I reviewed the quarter-label, source-row and reconciliation exceptions across these nests and want them recorded with the import.</span></label>}
         <label className="flex gap-2 rounded-lg border border-violet-200 bg-violet-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={monthlySplitConfirmed} onChange={(event) => setMonthlySplitConfirmed(event.target.checked)} /><span>I reviewed the monthly allocation values for all nests. The workbook has quarter totals only; monthly values must match the approved plan.</span></label>
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4"><p className="text-xs text-slate-600">This creates nest-specific quarter plans from one workbook. Purchase lines reach stock only after the nest acknowledges receipt.</p><button type="button" disabled={busy || hasMissingMappings || !monthlyTotalsValid || !monthlySplitConfirmed || (hasExceptions && !acknowledge) || !preview.canImport} onClick={() => void request("import")} className="rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Importing all nests…" : `Import for ${preview.nestCount} nests`}</button></div>
+        {hasMissingMappings && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Map the {missingMappingCount} remaining positive-quantity purchase line(s) to active catalog items. Open each nest card and choose an item in the Stock item column.</p>}
+        {!monthlyTotalsValid && <p role="status" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">One or more monthly category splits do not add up to the quarter allocation shown. Correct the red sums before importing.</p>}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4"><p className="text-xs text-slate-600">This creates nest-specific quarter plans from one workbook. Purchase lines reach stock only after the nest acknowledges receipt.</p><button type="button" disabled={busy || !canSubmitImport} onClick={() => void request("import")} className="rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Importing all nests…" : `Import for ${preview.nestCount} nests`}</button></div>
       </div>}
     </section>
   );
