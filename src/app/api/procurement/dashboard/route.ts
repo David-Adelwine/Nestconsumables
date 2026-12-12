@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
 
 type AppUser = NonNullable<Awaited<ReturnType<typeof getUserContext>>>;
@@ -41,6 +42,35 @@ type CatalogItemRow = {
   unit: string;
   unit_cost: number | string | null;
   currency_code: string | null;
+};
+
+type ImportedPlanLineRow = {
+  plan_line_id: string;
+  source_import_id: string;
+  inventory_item_id: string | null;
+  item_code: string | null;
+  description: string;
+  team: string | null;
+  unit_measure: string | null;
+  planned_quantity: number | string | null;
+  planned_unit_cost: number | string | null;
+  planned_amount: number | string | null;
+  line_type: string | null;
+  source_sheet: string | null;
+  source_row: number | null;
+};
+
+type ImportedRequestRow = {
+  import_id: string;
+  cycle_id: string;
+  source_period: string;
+  source_sheet: string;
+  original_file_name: string;
+  currency_code: string;
+  status: string;
+  planned_total: number | string;
+  imported_at: string;
+  purchase_request_id: string | null;
 };
 
 function canManageProcurement(user: AppUser): boolean {
@@ -295,6 +325,54 @@ export async function GET(request: Request) {
       throw new Error(requestsError.message);
     }
 
+    const admin = createAdminClient();
+    const { data: openCycles, error: cyclesError } = await admin
+      .from("app_expense_cycles")
+      .select("cycle_id, country, fiscal_year, quarter, currency_code, status")
+      .ilike("country", String(nest.country ?? ""))
+      .eq("status", "open")
+      .order("fiscal_year", { ascending: false })
+      .order("quarter", { ascending: false });
+    if (cyclesError) throw new Error(cyclesError.message);
+
+    const { data: importData, error: importsError } = await admin
+      .from("app_expense_workbook_imports")
+      .select("import_id, cycle_id, source_period, source_sheet, original_file_name, currency_code, status, planned_total, imported_at, purchase_request_id")
+      .eq("nest_id", nest.nest_id)
+      .order("imported_at", { ascending: false })
+      .limit(12);
+    const workbookImportReady = !importsError || !["42P01", "42703", "PGRST204", "PGRST205"].includes(importsError.code ?? "");
+    if (importsError && workbookImportReady) throw new Error(importsError.message);
+    const imports = (importsError ? [] : importData ?? []) as ImportedRequestRow[];
+    const importIds = (imports ?? []).map((row) => row.import_id);
+    let importedPlanLines: ImportedPlanLineRow[] = [];
+    if (importIds.length) {
+      const { data: planLines, error: planError } = await admin
+        .from("app_expense_plan_lines")
+        .select("plan_line_id, source_import_id, inventory_item_id, item_code, description, team, unit_measure, planned_quantity, planned_unit_cost, planned_amount, line_type, source_sheet, source_row")
+        .in("source_import_id", importIds)
+        .order("source_row", { ascending: true });
+      if (planError) throw new Error(planError.message);
+      importedPlanLines = planLines ?? [];
+    }
+    const purchaseLinesByImport = new Map<string, ImportedPlanLineRow[]>();
+    for (const line of importedPlanLines) {
+      if (!/purchase/i.test(String(line.line_type ?? "")) || Number(line.planned_quantity ?? 0) <= 0) continue;
+      const current = purchaseLinesByImport.get(String(line.source_import_id)) ?? [];
+      current.push(line);
+      purchaseLinesByImport.set(String(line.source_import_id), current);
+    }
+    const quarterIds = [...new Set((imports ?? []).map((row) => row.cycle_id))];
+    const quarterLabels = new Map<string, string>();
+    if (quarterIds.length) {
+      const { data: cycles, error: cyclesError } = await admin
+        .from("app_expense_cycles")
+        .select("cycle_id, fiscal_year, quarter, status")
+        .in("cycle_id", quarterIds);
+      if (cyclesError) throw new Error(cyclesError.message);
+      for (const row of cycles ?? []) quarterLabels.set(String(row.cycle_id), `${row.fiscal_year} Q${row.quarter}`);
+    }
+
     return NextResponse.json(
       {
         nests: nests.map((item) => ({
@@ -310,6 +388,13 @@ export async function GET(request: Request) {
           country: nest.country,
         },
         currencyCode,
+        openExpenseCycles: (openCycles ?? []).map((cycle) => ({
+          cycleId: String(cycle.cycle_id),
+          label: `${cycle.fiscal_year} · Q${cycle.quarter}`,
+          currencyCode: String(cycle.currency_code ?? currencyCode),
+          fiscalYear: Number(cycle.fiscal_year),
+          quarter: Number(cycle.quarter),
+        })),
         items: items.map((item) => {
           const stock = stockByItem.get(item.item_id);
 
@@ -328,6 +413,12 @@ export async function GET(request: Request) {
           };
         }),
         recentRequests: recentRequests ?? [],
+        workbookImportReady,
+        importedRequisitions: (imports ?? []).map((row) => ({
+          ...row,
+          quarterLabel: quarterLabels.get(String(row.cycle_id)) ?? "Quarter plan",
+          lines: purchaseLinesByImport.get(String(row.import_id)) ?? [],
+        })),
       },
       {
         headers: {
@@ -632,6 +723,106 @@ export async function POST(request: Request) {
         throw new Error(linesError.message);
       }
 
+      return NextResponse.json({ purchase });
+    }
+
+    if (body.action === "submit_imported_requisition") {
+      const nest = nests.find((item) => String(item.nest_id) === String(body.nestId ?? ""));
+      const importId = String(body.importId ?? "");
+      const submittedLines = Array.isArray(body.lines) ? body.lines as Array<Record<string, unknown>> : [];
+      if (!nest || !importId || submittedLines.length === 0) {
+        return NextResponse.json({ error: "Choose a valid imported requisition and at least one purchase line." }, { status: 400 });
+      }
+      const admin = createAdminClient();
+      const { data: sourceImport, error: importError } = await admin
+        .from("app_expense_workbook_imports")
+        .select("import_id, cycle_id, nest_id, country, currency_code, status, purchase_request_id")
+        .eq("import_id", importId)
+        .eq("nest_id", nest.nest_id)
+        .maybeSingle();
+      if (importError) throw new Error(importError.message);
+      if (!sourceImport) return NextResponse.json({ error: "Imported requisition not found for this nest." }, { status: 404 });
+      if (sourceImport.status !== "imported" || sourceImport.purchase_request_id) {
+        return NextResponse.json({ error: "This workbook requisition has already been submitted." }, { status: 409 });
+      }
+      const { data: cycle, error: cycleError } = await admin
+        .from("app_expense_cycles")
+        .select("status")
+        .eq("cycle_id", sourceImport.cycle_id)
+        .maybeSingle();
+      if (cycleError) throw new Error(cycleError.message);
+      if (cycle?.status !== "open") return NextResponse.json({ error: "The source quarter is no longer open for procurement." }, { status: 409 });
+      if (sourceImport.country?.toLowerCase() !== String(nest.country).toLowerCase()) {
+        return NextResponse.json({ error: "The imported workbook country does not match this nest." }, { status: 409 });
+      }
+
+      const lineIds = submittedLines.map((line) => String(line.planLineId ?? ""));
+      if (lineIds.some((id) => !id) || new Set(lineIds).size !== lineIds.length) {
+        return NextResponse.json({ error: "One or more purchase lines are invalid." }, { status: 400 });
+      }
+      const { data: sourceLines, error: sourceLinesError } = await admin
+        .from("app_expense_plan_lines")
+        .select("plan_line_id, inventory_item_id, item_code, description, unit_measure, planned_quantity, planned_unit_cost, line_type")
+        .eq("source_import_id", importId)
+        .in("plan_line_id", lineIds);
+      if (sourceLinesError) throw new Error(sourceLinesError.message);
+      const sourceLineMap = new Map((sourceLines ?? []).filter((line) => /purchase/i.test(String(line.line_type ?? "")) && Number(line.planned_quantity ?? 0) > 0).map((line) => [String(line.plan_line_id), line]));
+      if (sourceLineMap.size !== lineIds.length) return NextResponse.json({ error: "The submitted lines do not match the imported purchase lines." }, { status: 400 });
+      const itemIds = submittedLines.map((line) => String(line.itemId ?? ""));
+      if (itemIds.some((id) => !id)) return NextResponse.json({ error: "Each purchase line must have a catalog item." }, { status: 400 });
+      const currencyCode = getCurrency(nest.country);
+      if (!currencyCode || currencyCode !== sourceImport.currency_code) return NextResponse.json({ error: "The workbook currency does not match the nest." }, { status: 409 });
+      const { data: itemRows, error: itemRowsError } = await admin
+        .from("app_items")
+        .select("item_id, unit, currency_code, is_active")
+        .eq("country", nest.country)
+        .in("item_id", itemIds);
+      if (itemRowsError) throw new Error(itemRowsError.message);
+      const itemMap = new Map((itemRows ?? []).map((item) => [String(item.item_id), item]));
+      const requestLines: Array<{
+        item_id: string;
+        requested_quantity: number;
+        ordered_quantity: number;
+        received_quantity: number;
+        unit: string;
+        unit_cost_snapshot: number;
+      }> = [];
+      for (const line of submittedLines) {
+        const item = itemMap.get(String(line.itemId));
+        const quantity = Number(line.quantity);
+        const unitCost = Number(line.unitCost);
+        if (!item?.is_active || (item.currency_code && item.currency_code !== currencyCode) || !Number.isInteger(quantity) || quantity <= 0 || !Number.isFinite(unitCost) || unitCost < 0) {
+          return NextResponse.json({ error: "Every imported purchase line needs an active catalog item, whole-number quantity, and valid unit price." }, { status: 400 });
+        }
+        requestLines.push({ item_id: item.item_id, requested_quantity: quantity, ordered_quantity: quantity, received_quantity: 0, unit: item.unit, unit_cost_snapshot: unitCost });
+      }
+      const { data: purchase, error: purchaseError } = await admin
+        .from("app_purchase_requests")
+        .insert({ nest_id: nest.nest_id, currency_code: currencyCode, status: "ordered", created_by: user.userId })
+        .select("request_id, reference, status")
+        .single();
+      if (purchaseError) throw new Error(purchaseError.message);
+      const { error: linesError } = await admin.from("app_purchase_request_lines").insert(requestLines.map((line) => ({ ...line, request_id: purchase.request_id })));
+      if (linesError) {
+        await admin.from("app_purchase_requests").delete().eq("request_id", purchase.request_id);
+        throw new Error(linesError.message);
+      }
+      const { data: updatedImport, error: updateError } = await admin
+        .from("app_expense_workbook_imports")
+        .update({ status: "sent_to_nest", purchase_request_id: purchase.request_id, updated_at: new Date().toISOString() })
+        .eq("import_id", importId)
+        .eq("status", "imported")
+        .is("purchase_request_id", null)
+        .select("import_id")
+        .maybeSingle();
+      if (updateError) {
+        await admin.from("app_purchase_requests").delete().eq("request_id", purchase.request_id);
+        throw new Error(updateError.message);
+      }
+      if (!updatedImport) {
+        await admin.from("app_purchase_requests").delete().eq("request_id", purchase.request_id);
+        return NextResponse.json({ error: "This requisition was submitted by another request. Refresh the dashboard." }, { status: 409 });
+      }
       return NextResponse.json({ purchase });
     }
 
