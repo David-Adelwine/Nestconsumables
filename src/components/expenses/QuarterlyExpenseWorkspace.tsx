@@ -737,17 +737,23 @@ export function QuarterlyExpenseWorkspace({
       const allocationId = String(bucket.allocation_id ?? "");
       const category = text(bucket.allocation_name, "Uncategorised");
       bucketsById.set(allocationId, bucket);
-      bucketByImportedCategory.set(
-        `${nestId}:${String(bucket.allocation_key ?? "")}`,
-        allocationId,
-      );
-      const row = rowFor(nestId, category, allocationId);
-      row.allocation = data.monthlyAllocations
+      const allocationAmount = data.monthlyAllocations
         .filter((month) => String(month.allocation_id) === allocationId)
         .reduce((sum, month) => sum + numberValue(month.allocated_amount), 0);
+      if (bucket.source_import_id) {
+        bucketByImportedCategory.set(
+          `${nestId}:${String(bucket.allocation_key ?? "")}`,
+          allocationId,
+        );
+      }
+      if (bucket.source_import_id || allocationAmount > 0) {
+        const row = rowFor(nestId, category, allocationId);
+        row.allocation = allocationAmount;
+      }
     }
 
     for (const line of data.planLines) {
+      if (!line.source_import_id) continue;
       const nestId = String(line.nest_id ?? "");
       const categoryName = `${text(line.gl_code, "Unmapped GL")} · ${text(line.category || line.expense_type, "Uncategorised")}`;
       const categoryKey = importedCategoryKey(nestId, line.gl_code, line.category || line.expense_type);
@@ -800,6 +806,8 @@ export function QuarterlyExpenseWorkspace({
     }),
     { allocation: 0, planned: 0, recorded: 0 },
   );
+  const hasWorkbookAnalysisData = data.planLines.some((line) => Boolean(line.source_import_id)) ||
+    data.allocationBuckets.some((bucket) => Boolean(bucket.source_import_id));
 
   function nestName(nestId: unknown) {
     const nest = data.nests.find(
@@ -1650,7 +1658,13 @@ return (
                 </table>
               </TableWrap>
             ) : (
-              <div className="p-6"><EmptyState>No allocation, workbook plan, or expense rows match these filters for this quarter.</EmptyState></div>
+              <div className="p-6">
+                <EmptyState>
+                  {hasWorkbookAnalysisData
+                    ? "No allocation, workbook plan, or expense rows match these filters for this quarter."
+                    : "No consolidated workbook import is attached to this quarter yet. Upload the workbook from Procurement to populate its historical plan and category allocations."}
+                </EmptyState>
+              </div>
             )}
             <div className="border-t border-slate-200 bg-slate-50/70 px-5 py-3 text-xs leading-5 text-slate-600">
               The workbook plan is not counted as actual spend. Record actual vehicle fuel, generator fuel, and other activities in the quarter’s Activities &amp; expenses tab; those entries appear here against their allocation.

@@ -392,7 +392,7 @@ export async function GET(request: Request) {
     const { data: allocationBucketRows, error: allocationBucketError } = selectedCycle
       ? await supabase
           .from("app_expense_allocation_buckets")
-          .select("allocation_id, cycle_id, nest_id, allocation_key, allocation_name, allocation_type, notes")
+          .select("allocation_id, cycle_id, nest_id, allocation_key, allocation_name, allocation_type, source_import_id, notes")
           .eq("cycle_id", selectedCycle.cycle_id)
           .order("nest_id")
           .order("allocation_name")
@@ -462,7 +462,7 @@ export async function GET(request: Request) {
           ? supabase
               .from("app_expense_plan_lines")
               .select(
-                "plan_line_id, cycle_id, nest_id, scope_type, scope_label, department, team, gl_code, category, expense_type, line_type, item_code, description, unit_measure, planned_quantity, planned_unit_cost, planned_amount, vendor_id, vendor_name_snapshot, blanket_po, notes, source_sheet, source_row, source_line_key, sort_order, copied_from_plan_line_id, created_by, updated_by, created_at, updated_at",
+                "plan_line_id, cycle_id, nest_id, scope_type, scope_label, department, team, gl_code, category, expense_type, line_type, item_code, description, unit_measure, planned_quantity, planned_unit_cost, planned_amount, vendor_id, vendor_name_snapshot, blanket_po, notes, source_sheet, source_row, source_line_key, source_import_id, sort_order, copied_from_plan_line_id, created_by, updated_by, created_at, updated_at",
               )
               .eq("cycle_id", selectedCycle.cycle_id)
               .order("sort_order")
