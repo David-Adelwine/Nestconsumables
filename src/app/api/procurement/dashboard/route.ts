@@ -357,14 +357,14 @@ export async function GET(request: Request) {
       purchaseLinesByImport.set(String(line.source_import_id), current);
     }
     const quarterIds = [...new Set((imports ?? []).map((row) => row.cycle_id))];
-    const quarterLabels = new Map<string, string>();
+    const quarterInfo = new Map<string, { label: string; status: string }>();
     if (quarterIds.length) {
       const { data: cycles, error: cyclesError } = await admin
         .from("app_expense_cycles")
         .select("cycle_id, fiscal_year, quarter, status")
         .in("cycle_id", quarterIds);
       if (cyclesError) throw new Error(cyclesError.message);
-      for (const row of cycles ?? []) quarterLabels.set(String(row.cycle_id), `${row.fiscal_year} Q${row.quarter}`);
+      for (const row of cycles ?? []) quarterInfo.set(String(row.cycle_id), { label: `${row.fiscal_year} Q${row.quarter}`, status: String(row.status) });
     }
 
     return NextResponse.json(
@@ -403,7 +403,8 @@ export async function GET(request: Request) {
         workbookImportReady,
         importedRequisitions: (imports ?? []).map((row) => ({
           ...row,
-          quarterLabel: quarterLabels.get(String(row.cycle_id)) ?? "Quarter plan",
+          quarterLabel: quarterInfo.get(String(row.cycle_id))?.label ?? "Quarter plan",
+          quarterStatus: quarterInfo.get(String(row.cycle_id))?.status ?? "unknown",
           lines: purchaseLinesByImport.get(String(row.import_id)) ?? [],
         })),
       },

@@ -70,6 +70,32 @@ type ImportRow = {
   isOrderable: boolean;
   warnings: string[];
 };
+type ImportedPlanRow = {
+  cycle_id: string;
+  nest_id: number;
+  scope_type: string;
+  scope_label: string;
+  department: string | null;
+  team: string | null;
+  gl_code: string | null;
+  category: string | null;
+  expense_type: string | null;
+  line_type: string | null;
+  item_code: string | null;
+  inventory_item_id: string | null;
+  description: string;
+  unit_measure: string | null;
+  planned_quantity: number | null;
+  planned_unit_cost: number | string | null;
+  planned_amount: number | null;
+  vendor_name_snapshot: string | null;
+  source_sheet: string;
+  source_row: number;
+  source_line_key: string;
+  source_import_id: string;
+  created_by: string;
+  updated_by: string;
+};
 type NestPreview = {
   nestId: number;
   nestCode: string;
@@ -77,6 +103,7 @@ type NestPreview = {
   country: string;
   cycleId: string;
   cycleLabel: string;
+  cycleStatus: string;
   currencyCode: string;
   sourceSheet: string;
   rows: ImportRow[];
@@ -128,6 +155,35 @@ function canManageCountry(user: AppUser, country: string) {
 
 function rounded(value: number) {
   return Math.round((value + Number.EPSILON) * 100) / 100;
+}
+
+async function refreshReadOnlyAllocationTotal(
+  admin: ReturnType<typeof createAdminClient>,
+  cycleId: string,
+  nestId: number,
+) {
+  const { data: buckets, error: bucketsError } = await admin
+    .from("app_expense_allocation_buckets")
+    .select("allocation_id")
+    .eq("cycle_id", cycleId)
+    .eq("nest_id", nestId);
+  if (bucketsError) throw new Error(bucketsError.message);
+  const allocationIds = (buckets ?? []).map((bucket) => bucket.allocation_id);
+  let amount = 0;
+  if (allocationIds.length) {
+    const { data: months, error: monthsError } = await admin
+      .from("app_expense_allocation_months")
+      .select("allocated_amount")
+      .in("allocation_id", allocationIds);
+    if (monthsError) throw new Error(monthsError.message);
+    amount = rounded((months ?? []).reduce((sum, month) => sum + Number(month.allocated_amount ?? 0), 0));
+  }
+  const { error: allocationError } = await admin
+    .from("app_expense_nest_allocations")
+    .update({ allocation_amount: amount, updated_at: new Date().toISOString() })
+    .eq("cycle_id", cycleId)
+    .eq("nest_id", nestId);
+  if (allocationError) throw new Error(allocationError.message);
 }
 
 function sourceTabKey(value: string) {
@@ -290,6 +346,7 @@ function buildNestPreview(
     country: nest.country,
     cycleId: cycle.cycle_id,
     cycleLabel: `${cycle.fiscal_year} · Q${cycle.quarter}`,
+    cycleStatus: cycle.status,
     currencyCode: currency,
     sourceSheet: sheet.name,
     rows,
@@ -314,6 +371,8 @@ function parseJsonForm<T>(value: FormDataEntryValue | null, fallback: T): T {
 export async function POST(request: Request) {
   let importBatchId: string | null = null;
   const affectedNests: Array<{ cycleId: string; nestId: number }> = [];
+  const insertedPlanLineIds: string[] = [];
+  const updatedPlanLineSnapshots: Array<{ planLineId: string; values: Record<string, unknown> }> = [];
   try {
     const user = await getUserContext();
     if (!user?.isActive || !user.hasApplicationAccess) return jsonError("Sign in with an active application account.", 401);
@@ -432,14 +491,30 @@ export async function POST(request: Request) {
       .from("app_expense_cycles")
       .select("cycle_id, country, fiscal_year, quarter, currency_code, status")
       .eq("fiscal_year", fiscalYear)
-      .eq("quarter", quarter)
-      .eq("status", "open");
+      .eq("quarter", quarter);
     if (cycleError) throw new Error(cycleError.message);
     const cycles = (cycleData ?? []) as CycleRow[];
     const cycleByCountry = new Map(cycles.map((cycle) => [countryCode(cycle.country), cycle]));
     const missingCycles = countries.filter((country) => !cycleByCountry.has(country));
     if (missingCycles.length) {
-      return jsonError(`Create and open ${period} in every country represented in this workbook before importing. Missing open quarter(s): ${missingCycles.join(", ")}.`, 409, { missingCycles, period });
+      return jsonError(`Create the ${period} quarterly expense workspace in every country represented in this workbook before importing. Missing quarter(s): ${missingCycles.join(", ")}.`, 409, { missingCycles, period });
+    }
+
+    const unsupportedCycleStatuses = countries.filter((country) => {
+      const status = cycleByCountry.get(country)?.status;
+      return !["open", "closed", "approved"].includes(String(status));
+    });
+    if (unsupportedCycleStatuses.length) {
+      return jsonError(`Open the quarter for live planning or close/approve it for historical comparison before importing. Unsupported quarter status in: ${unsupportedCycleStatuses.join(", ")}.`, 409, { unsupportedCycleStatuses, period });
+    }
+
+    const quarterEnd = Date.UTC(fiscalYear, quarter * 3, 1);
+    const openPastQuarterCountries = quarterEnd <= Date.now()
+      ? countries.filter((country) => cycleByCountry.get(country)?.status === "open")
+      : [];
+    if (openPastQuarterCountries.length) {
+      const openPastQuarterCycleIds = Object.fromEntries(openPastQuarterCountries.map((country) => [country, cycleByCountry.get(country)!.cycle_id]));
+      return jsonError(`${period} has ended. Close the quarter in ${openPastQuarterCountries.join(", ")} before importing it as historical data. Closed quarters remain available for analysis and comparison, without new activities or purchases.`, 409, { openPastQuarterCountries, openPastQuarterCycleIds, period });
     }
 
     const countryCurrency = new Map<string, string>();
@@ -546,6 +621,7 @@ export async function POST(request: Request) {
       planned_totals_by_currency: plannedTotalsByCurrency,
       reconciliation: {
         nests: nestPreviews.map((nest) => ({ nestId: nest.nestId, country: nest.country, sourceSheet: nest.sourceSheet, reconciliation: nest.reconciliation })),
+        countryQuarterStatuses: Object.fromEntries(countries.map((country) => [country, cycleByCountry.get(country)?.status ?? "unknown"])),
         periodSource: periodResolution.source,
         periodWarnings,
         plannedTotalsByCurrency,
@@ -575,6 +651,7 @@ export async function POST(request: Request) {
           reconciliation: {
             rows: nestPreview.reconciliation,
             warnings: nestPreview.warnings,
+            quarterStatus: nestPreview.cycleStatus,
             periodWarnings: periodWarnings.filter((warning) => warning.startsWith(`${nestPreview.sourceSheet}:`)),
             rowExceptions: nestPreview.rows.flatMap((row) => row.warnings.length ? [{ sourceSheet: row.sourceSheet, sourceRow: row.sourceRow, description: row.description, reasons: row.warnings }] : []),
             acknowledged: acknowledge,
@@ -611,7 +688,7 @@ export async function POST(request: Request) {
         if (monthsError) throw new Error(monthsError.message);
 
         const itemById = new Map(nestPreview.items.map((item) => [item.item_id, item]));
-        const planRows = nestPreview.rows.map((row) => {
+        const planRows: ImportedPlanRow[] = nestPreview.rows.map((row) => {
           const item = itemById.get(String(row.itemId));
           return {
             cycle_id: nestPreview.cycleId,
@@ -640,21 +717,88 @@ export async function POST(request: Request) {
             updated_by: user.userId,
           };
         });
-        for (let offset = 0; offset < planRows.length; offset += 250) {
-          const { error: plansError } = await admin.from("app_expense_plan_lines").insert(planRows.slice(offset, offset + 250));
+        const { data: existingPlanLines, error: existingPlanLinesError } = await admin
+          .from("app_expense_plan_lines")
+          .select("*")
+          .eq("cycle_id", nestPreview.cycleId)
+          .eq("nest_id", nestPreview.nestId)
+          .is("source_import_id", null);
+        if (existingPlanLinesError) throw new Error(existingPlanLinesError.message);
+        const desiredSourceRows = new Set(planRows.map((row) => `${compactNestKey(String(row.source_sheet))}:${row.source_row}`));
+        const templateRowsBySource = new Map<string, Array<Record<string, unknown> & { plan_line_id: string }>>();
+        const existingRows = (existingPlanLines ?? []) as Array<Record<string, unknown> & {
+          plan_line_id: string;
+          source_sheet: string | null;
+          source_row: number | string | null;
+        }>;
+        for (const existing of existingRows) {
+          if (existing.source_sheet == null || existing.source_row == null) continue;
+          const key = `${compactNestKey(String(existing.source_sheet))}:${existing.source_row}`;
+          if (!desiredSourceRows.has(key)) continue;
+          templateRowsBySource.set(key, [...(templateRowsBySource.get(key) ?? []), existing]);
+        }
+        const newPlanRows: ImportedPlanRow[] = [];
+        for (const planRow of planRows) {
+          const sourceKey = `${compactNestKey(String(planRow.source_sheet))}:${planRow.source_row}`;
+          const candidates = templateRowsBySource.get(sourceKey) ?? [];
+          if (candidates.length > 1) {
+            throw new Error(`Multiple existing quarter-plan rows match ${planRow.source_sheet} row ${planRow.source_row}. Resolve the duplicate source rows before importing.`);
+          }
+          const templateRow = candidates[0];
+          if (!templateRow) {
+            newPlanRows.push(planRow);
+            continue;
+          }
+
+          const updateValues: Partial<ImportedPlanRow> = { ...planRow };
+          delete updateValues.created_by;
+          const snapshotValues = Object.fromEntries(Object.keys(updateValues).map((key) => [key, templateRow[key] ?? null]));
+          updatedPlanLineSnapshots.push({ planLineId: String(templateRow.plan_line_id), values: snapshotValues });
+          const { data: updatedPlanLine, error: updatePlanLineError } = await admin
+            .from("app_expense_plan_lines")
+            .update(updateValues)
+            .eq("plan_line_id", templateRow.plan_line_id)
+            .is("source_import_id", null)
+            .select("plan_line_id")
+            .maybeSingle();
+          if (updatePlanLineError) throw new Error(updatePlanLineError.message);
+          if (!updatedPlanLine) throw new Error(`Quarter-plan row ${planRow.source_sheet} row ${planRow.source_row} changed during import. Refresh the workbook preview and try again.`);
+        }
+        for (let offset = 0; offset < newPlanRows.length; offset += 250) {
+          const { data: insertedPlanRows, error: plansError } = await admin
+            .from("app_expense_plan_lines")
+            .insert(newPlanRows.slice(offset, offset + 250))
+            .select("plan_line_id");
           if (plansError) throw new Error(plansError.message);
+          insertedPlanLineIds.push(...(insertedPlanRows ?? []).map((row) => String(row.plan_line_id)));
         }
       }
 
       for (const target of affectedNests) {
-        const { error: refreshError } = await userSupabase.rpc("app_refresh_nest_quarter_allocation", { p_cycle_id: target.cycleId, p_nest_id: target.nestId });
-        if (refreshError) throw new Error(refreshError.message);
+        const cycle = nestPreviews.find((nest) => nest.cycleId === target.cycleId && nest.nestId === target.nestId);
+        if (cycle?.cycleStatus === "open") {
+          const { error: refreshError } = await userSupabase.rpc("app_refresh_nest_quarter_allocation", { p_cycle_id: target.cycleId, p_nest_id: target.nestId });
+          if (refreshError) throw new Error(refreshError.message);
+        } else {
+          await refreshReadOnlyAllocationTotal(admin, target.cycleId, target.nestId);
+        }
       }
-      return NextResponse.json({ imported: true, batchId: importBatchId, nestCount: nestPreviews.length, lineCount: totalLines, plannedTotalsByCurrency, sourcePeriod: period, periodWarnings }, { status: 201 });
+      return NextResponse.json({ imported: true, batchId: importBatchId, nestCount: nestPreviews.length, lineCount: totalLines, plannedTotalsByCurrency, sourcePeriod: period, periodWarnings, countryQuarterStatuses: Object.fromEntries(countries.map((country) => [country, cycleByCountry.get(country)?.status ?? "unknown"])) }, { status: 201 });
     } catch (error) {
+      for (let offset = 0; offset < insertedPlanLineIds.length; offset += 500) {
+        await admin.from("app_expense_plan_lines").delete().in("plan_line_id", insertedPlanLineIds.slice(offset, offset + 500));
+      }
+      for (const snapshot of updatedPlanLineSnapshots) {
+        await admin.from("app_expense_plan_lines").update(snapshot.values).eq("plan_line_id", snapshot.planLineId);
+      }
       await admin.from("app_expense_workbook_batches").delete().eq("batch_id", importBatchId);
       for (const target of affectedNests) {
-        await userSupabase.rpc("app_refresh_nest_quarter_allocation", { p_cycle_id: target.cycleId, p_nest_id: target.nestId });
+        const cycle = nestPreviews.find((nest) => nest.cycleId === target.cycleId && nest.nestId === target.nestId);
+        if (cycle?.cycleStatus === "open") {
+          await userSupabase.rpc("app_refresh_nest_quarter_allocation", { p_cycle_id: target.cycleId, p_nest_id: target.nestId });
+        } else {
+          await refreshReadOnlyAllocationTotal(admin, target.cycleId, target.nestId);
+        }
       }
       throw error;
     }

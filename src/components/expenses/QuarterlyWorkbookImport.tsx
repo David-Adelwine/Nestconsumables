@@ -37,6 +37,7 @@ type NestPreview = {
   country: string;
   cycleId: string;
   cycleLabel: string;
+  cycleStatus: string;
   currencyCode: string;
   sourceSheet: string;
   rows: PreviewRow[];
@@ -55,6 +56,11 @@ type Preview = {
   nests: NestPreview[];
   canImport: boolean;
   error?: string;
+};
+type QuarterSetup = {
+  period: string;
+  missingCycles: string[];
+  openCycleIds: Record<string, string>;
 };
 
 const inputClass = "w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-sm text-slate-900";
@@ -78,6 +84,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
+  const [quarterSetup, setQuarterSetup] = useState<QuarterSetup | null>(null);
 
   async function request(mode: "preview" | "import") {
     if (!file) {
@@ -87,6 +94,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
     setBusy(true);
     setError("");
     setMessage("");
+    setQuarterSetup(null);
     try {
       const body = new FormData();
       body.set("mode", mode);
@@ -97,7 +105,18 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       body.set("monthlySplitConfirmed", String(monthlySplitConfirmed));
       const response = await fetch("/api/expenses/workbook-import", { method: "POST", body, cache: "no-store" });
       const result = await response.json();
-      if (!response.ok) throw new Error(result.error ?? "Workbook processing failed.");
+      if (!response.ok) {
+        if (mode === "preview" && response.status === 409 && result.period) {
+          const missingCycles = Array.isArray(result.missingCycles) ? result.missingCycles.map(String) : [];
+          const openCycleIds = result.openPastQuarterCycleIds && typeof result.openPastQuarterCycleIds === "object"
+            ? Object.fromEntries(Object.entries(result.openPastQuarterCycleIds).map(([country, cycleId]) => [country, String(cycleId)]))
+            : {};
+          if (missingCycles.length || Object.keys(openCycleIds).length) {
+            setQuarterSetup({ period: String(result.period), missingCycles, openCycleIds });
+          }
+        }
+        throw new Error(result.error ?? "Workbook processing failed.");
+      }
       if (mode === "preview") {
         const next = result as Preview;
         setPreview(next);
@@ -121,6 +140,74 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
     }
   }
 
+  async function prepareQuarterWorkspaces() {
+    if (!quarterSetup) return;
+    const periodMatch = quarterSetup.period.match(/^(20\d{2})-Q([1-4])$/);
+    if (!periodMatch) {
+      setError("The workbook period could not be used to create its quarter workspaces.");
+      return;
+    }
+
+    const fiscalYear = Number(periodMatch[1]);
+    const quarter = Number(periodMatch[2]);
+    const isPastQuarter = Date.UTC(fiscalYear, quarter * 3, 1) <= Date.now();
+    const currencyByCountry: Record<string, string> = { GH: "GHS", RW: "RWF", NG: "NGN", CI: "XOF", KE: "KES" };
+    const sendQuarterAction = async (values: Record<string, unknown>) => {
+      const response = await fetch("/api/expenses/quarterly", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(values),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? "Unable to prepare the quarterly workspace.");
+      return result;
+    };
+
+    setBusy(true);
+    setError("");
+    setMessage("");
+    try {
+      for (const [country, cycleId] of Object.entries(quarterSetup.openCycleIds)) {
+        await sendQuarterAction({ action: "set_cycle_status", country, cycleId, status: "closed" });
+      }
+
+      for (const country of quarterSetup.missingCycles) {
+        const currencyCode = currencyByCountry[country];
+        if (!currencyCode) throw new Error(`No currency is configured for ${country}.`);
+        const created = await fetch("/api/expenses/quarterly", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "create_cycle", country, fiscalYear, quarter, currencyCode }),
+        });
+        const result = await created.json();
+        if (!created.ok) {
+          if (created.status === 409) continue;
+          throw new Error(result.error ?? `Unable to create the ${country} quarter.`);
+        }
+
+        const cycleId = String(result.cycle?.cycle_id ?? "");
+        if (!cycleId) throw new Error(`The ${country} quarter was created without returning its ID.`);
+        let status = String(result.cycle?.status ?? "open");
+        if (status === "draft") {
+          await sendQuarterAction({ action: "set_cycle_status", country, cycleId, status: "open" });
+          status = "open";
+        }
+        if (isPastQuarter && status === "open") {
+          await sendQuarterAction({ action: "set_cycle_status", country, cycleId, status: "closed" });
+        } else if (!isPastQuarter && status !== "open") {
+          throw new Error(`${country} quarter was created with status ${status}; open it before importing a live plan.`);
+        }
+      }
+
+      setQuarterSetup(null);
+      await request("preview");
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Unable to prepare the quarterly workspace.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   const hasExceptions = Boolean(preview && (preview.source.periodWarnings.length > 0 || preview.nests.some((nest) => nest.reconciliation.some((row) => row.status !== "matched") || nest.rows.some((row) => !row.glCode || !row.spendType || row.amount === null))));
   const hasMissingMappings = Boolean(preview?.nests.some((nest) => nest.rows.some((row) => row.isOrderable && !mapping[lineKey(nest.nestId, row.sourceRow)] && !row.itemId)));
   const monthlyTotalsValid = Boolean(preview?.nests.every((nest) => nest.allocations.every((allocation) => {
@@ -136,12 +223,13 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       </div>
       <div className="grid gap-3 md:grid-cols-[minmax(16rem,1fr)_auto] md:items-end">
         <label className="grid gap-1 text-xs font-semibold text-slate-700">Consolidated Excel workbook (.xlsx)
-          <input className={inputClass} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { setFile(event.target.files?.[0] ?? null); setPreview(null); setMapping({}); setMonths({}); }} />
+          <input className={inputClass} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { setFile(event.target.files?.[0] ?? null); setPreview(null); setMapping({}); setMonths({}); setQuarterSetup(null); }} />
         </label>
         <button type="button" disabled={busy || !file} onClick={() => void request("preview")} className="rounded-lg bg-violet-800 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Processing…" : "Validate all nest tabs"}</button>
       </div>
-      <p className="mt-2 text-xs text-slate-500">Each country in the workbook must have an open quarter for the period identified in its nest tabs. The uploader needs Procurement or Business Ops access in every represented country.</p>
+      <p className="mt-2 text-xs text-slate-500">Create the matching quarterly expense workspaces first. The workbook attaches each nest to its country’s quarter for the period shown above. Open quarters feed allocations into Activities &amp; Expenses; closed or approved quarters are historical-only. The uploader needs Procurement or Business Ops access in every represented country.</p>
       {error && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
+      {quarterSetup && <div className="mt-4 rounded-xl border border-violet-200 bg-violet-50 p-4 text-sm text-violet-950"><p className="font-bold">Prepare quarterly expense workspaces for {quarterSetup.period}</p><p className="mt-1">{quarterSetup.missingCycles.length ? `Create missing country quarters: ${quarterSetup.missingCycles.join(", ")}.` : `Close the ended quarters in ${Object.keys(quarterSetup.openCycleIds).join(", ")} for historical-only use.`} {Date.UTC(Number(quarterSetup.period.slice(0, 4)), Number(quarterSetup.period.slice(-1)) * 3, 1) <= Date.now() && "Ended quarters will be closed so no new activities or purchases can be recorded."}</p><button type="button" disabled={busy} onClick={() => void prepareQuarterWorkspaces()} className="mt-3 rounded-lg bg-violet-800 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Preparing quarters…" : "Prepare quarters and continue"}</button></div>}
       {message && <p role="status" className="mt-4 rounded-lg border border-emerald-200 bg-emerald-50 p-3 text-sm text-emerald-900">{message}</p>}
       {preview && <div className="mt-5 space-y-5">
         <div className="flex flex-wrap gap-x-6 gap-y-2 rounded-xl bg-slate-50 p-3 text-sm"><span><b>File:</b> {preview.source.fileName}</span><span><b>Period:</b> {preview.source.period}</span><span><b>Period source:</b> {preview.source.periodSource ?? "Not identified"}</span><span><b>Nests:</b> {preview.nestCount}</span><span><b>Detail rows:</b> {preview.totalLines}</span><span><b>Planned totals:</b> {Object.entries(preview.plannedTotalsByCurrency).map(([currency, amount]) => `${money(amount, currency)}`).join(" · ")}</span><span><b>Summary:</b> {preview.source.summarySheet ?? "Not found"}</span></div>
@@ -151,7 +239,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
           const nestTotal = nest.rows.reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
           const labels = monthsFor(nest);
           return <details key={nest.nestId} className="overflow-hidden rounded-xl border border-slate-200 bg-white" open={preview.nests.length <= 3}>
-            <summary className="flex cursor-pointer list-none flex-wrap items-center gap-3 bg-slate-50 px-4 py-3"><span className="min-w-40 flex-1"><strong className="text-slate-950">{nest.nestCode} · {nest.nestName}</strong><span className="ml-2 text-xs text-slate-500">{nest.country} · {nest.cycleLabel} · {nest.rows.length} rows</span></span><span className="text-sm font-bold text-slate-900">{money(nestTotal, nest.currencyCode)}</span><span className={`rounded-full px-2.5 py-1 text-xs font-bold ${mappingCount ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-800"}`}>{mappingCount ? `${mappingCount} item mappings needed` : "Mapped"}</span></summary>
+            <summary className="flex cursor-pointer list-none flex-wrap items-center gap-3 bg-slate-50 px-4 py-3"><span className="min-w-40 flex-1"><strong className="text-slate-950">{nest.nestCode} · {nest.nestName}</strong><span className="ml-2 text-xs text-slate-500">{nest.country} · {nest.cycleLabel} · {nest.cycleStatus.replaceAll("_", " ")} · {nest.rows.length} rows</span></span><span className="text-sm font-bold text-slate-900">{money(nestTotal, nest.currencyCode)}</span><span className={`rounded-full px-2.5 py-1 text-xs font-bold ${mappingCount ? "bg-amber-100 text-amber-900" : "bg-emerald-100 text-emerald-800"}`}>{mappingCount ? `${mappingCount} item mappings needed` : "Mapped"}</span></summary>
             <div className="space-y-5 border-t p-4">
               {nest.warnings.length > 0 && <ul className="list-disc space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 pl-7 text-xs text-amber-950">{nest.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
               <div>
