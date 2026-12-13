@@ -1,8 +1,9 @@
 "use client";
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from "react";
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { MonthlySpendChart } from "./MonthlySpendChart";
 
 type WorkspaceMode = "planning" | "finance";
 type TabName = "overview" | "plan" | "entries" | "budgets" | "fuel" | "catalog";
@@ -334,6 +335,7 @@ export function QuarterlyExpenseWorkspace({
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("quarter");
   const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState("");
+  const monthlySpendDetailsRef = useRef<HTMLDetailsElement>(null);
   const [monthlyControlCategoryChoice, setMonthlyControlCategoryChoice] = useState("all");
   const [allocationMonthView, setAllocationMonthView] = useState("quarter");
   const [allocationCategoryChoice, setAllocationCategoryChoice] = useState("all");
@@ -574,42 +576,81 @@ export function QuarterlyExpenseWorkspace({
   const activeMonthlyCategory = monthlyCategoryOptions.includes(monthlyControlCategoryChoice)
     ? monthlyControlCategoryChoice
     : "all";
-  const monthlySpendRows = monthlyNestBuckets
-    .filter((bucket) => activeMonthlyCategory === "all" || text(bucket.allocation_name, "Budget category") === activeMonthlyCategory)
-    .map((bucket, index) => {
-      const matchingMonths = data.monthlyAllocations.filter((row) =>
-        String(row.allocation_id) === String(bucket.allocation_id) &&
-        (activeSpendPeriod === "quarter" || String(row.month_start).slice(0, 10) === activeSpendPeriod),
-      );
-      const matchingEntries = cycleEntries
-        .filter(
-          (entry) => {
-            const entryMonth = String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7);
-            const inSelectedPeriod = activeSpendPeriod === "quarter"
-              ? quarterMonths.some((month) => month.value.slice(0, 7) === entryMonth)
-              : entryMonth === activeSpendPeriod.slice(0, 7);
-            return String(entry.allocation_id) === String(bucket.allocation_id) &&
-              inSelectedPeriod &&
-              !["rejected", "cancelled"].includes(String(entry.status));
-          },
-        );
-      const committed = matchingEntries.reduce(
-        (sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount),
-        0,
-      );
-      const amount = matchingMonths.reduce((sum, row) => sum + numberValue(row.allocated_amount), 0);
-      return {
-        key: `${bucket.allocation_id}-${index}`,
-        name: text(bucket.allocation_name, "Budget category"),
-        nestId: String(bucket.nest_id),
-        amount,
-        committed,
-        balance: amount > 0 ? amount - committed : 0,
-        hasAllocation: amount > 0,
-        utilization: amount > 0 ? (committed / amount) * 100 : 0,
-        entryCount: matchingEntries.length,
-      };
-    });
+  const monthlySpendBuckets = monthlyNestBuckets.filter(
+    (bucket) => activeMonthlyCategory === "all" || text(bucket.allocation_name, "Budget category") === activeMonthlyCategory,
+  );
+  const quarterMonthKeys = new Set(quarterMonths.map((month) => month.value.slice(0, 7)));
+  const monthlyEntries = cycleEntries.flatMap((entry) => {
+    const month = String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7);
+    if (!quarterMonthKeys.has(month) || ["rejected", "cancelled"].includes(String(entry.status))) return [];
+
+    return [{
+      month,
+      allocationId: String(entry.allocation_id ?? ""),
+      nestId: String(entry.nest_id ?? ""),
+      amount: numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
+    }];
+  });
+  const monthlySpendByBucket = monthlySpendBuckets.map((bucket) => {
+    const allocationId = String(bucket.allocation_id);
+    const allocations = data.monthlyAllocations.filter((row) => String(row.allocation_id) === allocationId);
+    const entries = monthlyEntries.filter((entry) => entry.allocationId === allocationId);
+
+    return {
+      key: allocationId,
+      name: text(bucket.allocation_name, "Budget category"),
+      nestId: String(bucket.nest_id),
+      months: quarterMonths.map((month) => {
+        const matchingAllocations = allocations.filter((row) => String(row.month_start).slice(0, 10) === month.value);
+        const matchingEntries = entries.filter((entry) => entry.month === month.value.slice(0, 7));
+        return {
+          month: month.value,
+          amount: matchingAllocations.reduce((sum, row) => sum + numberValue(row.allocated_amount), 0),
+          allocationCount: matchingAllocations.length,
+          committed: matchingEntries.reduce((sum, entry) => sum + entry.amount, 0),
+          entryCount: matchingEntries.length,
+        };
+      }),
+    };
+  });
+  const monthlySpendRows = monthlySpendByBucket.map(({ months, ...bucket }) => {
+    const selectedMonths = activeSpendPeriod === "quarter"
+      ? months
+      : months.filter((month) => month.month === activeSpendPeriod);
+    const amount = selectedMonths.reduce((sum, month) => sum + month.amount, 0);
+    const committed = selectedMonths.reduce((sum, month) => sum + month.committed, 0);
+
+    return {
+      ...bucket,
+      amount,
+      committed,
+      balance: amount > 0 ? amount - committed : 0,
+      hasAllocation: amount > 0,
+      utilization: amount > 0 ? (committed / amount) * 100 : 0,
+      entryCount: selectedMonths.reduce((sum, month) => sum + month.entryCount, 0),
+    };
+  });
+  const monthlySpendChartData = quarterMonths.map((month, index) => {
+    const bucketMonths = monthlySpendByBucket.map((bucket) => bucket.months[index]);
+    return {
+      ...month,
+      allocation: bucketMonths.some((row) => row.allocationCount > 0)
+        ? bucketMonths.reduce((sum, row) => sum + row.amount, 0)
+        : null,
+      expenses: bucketMonths.some((row) => row.entryCount > 0)
+        ? bucketMonths.reduce((sum, row) => sum + row.committed, 0)
+        : null,
+    };
+  });
+  const knownAllocationIds = new Set(data.allocationBuckets.map((bucket) => String(bucket.allocation_id)));
+  const visibleNestIds = new Set(data.nests.map((nest) => String(getNestId(nest))));
+  const unmatchedMonthlyEntries = activeMonthlyCategory === "all"
+    ? monthlyEntries.filter((entry) =>
+        !knownAllocationIds.has(entry.allocationId) &&
+        (monthlyControlNestId === "all" ? visibleNestIds.has(entry.nestId) : entry.nestId === monthlyControlNestId) &&
+        (activeSpendPeriod === "quarter" || entry.month === activeSpendPeriod.slice(0, 7)),
+      )
+    : [];
   const monthlyNestAllocation = monthlySpendRows.reduce(
     (sum, row) => sum + row.amount,
     0,
@@ -1721,7 +1762,26 @@ return (
                 Select a nest or all nests to see the quarter total, monthly spend, and category breakdown.
               </div>
             ) : (
-              <details className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
+              <>
+                <MonthlySpendChart
+                  months={monthlySpendChartData}
+                  currency={currency}
+                  formatAmount={(value) => money(value, currency)}
+                  onSelectMonth={(month) => {
+                    setSelectedSpendMonth(month);
+                    if (monthlySpendDetailsRef.current) monthlySpendDetailsRef.current.open = true;
+                  }}
+                />
+                {unmatchedMonthlyEntries.length > 0 && (
+                  <p className="mt-3 text-sm text-slate-600">
+                    Expenses without a matching budget category for {monthlySpendPeriodLabel.toLowerCase()}:{" "}
+                    <strong className="text-slate-900">
+                      {money(unmatchedMonthlyEntries.reduce((sum, entry) => sum + entry.amount, 0), currency)}
+                    </strong>{" "}
+                    across {unmatchedMonthlyEntries.length} {unmatchedMonthlyEntries.length === 1 ? "entry" : "entries"}.
+                  </p>
+                )}
+              <details ref={monthlySpendDetailsRef} className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
                 <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-3 marker:hidden">
                   <span className="min-w-0">
                     <span className="font-semibold text-slate-900">{monthlyControlNestId === "all" ? `All nests · ${country}` : nestName(monthlyControlNestId)}</span>
@@ -1807,6 +1867,7 @@ return (
                 )}
                 </div>
               </details>
+              </>
             )}
           </section>
         )}
