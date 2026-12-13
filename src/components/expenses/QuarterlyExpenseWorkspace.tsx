@@ -581,11 +581,13 @@ export function QuarterlyExpenseWorkspace({
   );
   const quarterMonthKeys = new Set(quarterMonths.map((month) => month.value.slice(0, 7)));
   const monthlyEntries = cycleEntries.flatMap((entry) => {
-    const month = String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7);
+    const day = String(entry.expense_date ?? entry.created_at ?? "").slice(0, 10);
+    const month = day.slice(0, 7);
     if (!quarterMonthKeys.has(month) || ["rejected", "cancelled"].includes(String(entry.status))) return [];
 
     return [{
       month,
+      day,
       allocationId: String(entry.allocation_id ?? ""),
       nestId: String(entry.nest_id ?? ""),
       amount: numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
@@ -609,6 +611,7 @@ export function QuarterlyExpenseWorkspace({
           allocationCount: matchingAllocations.length,
           committed: matchingEntries.reduce((sum, entry) => sum + entry.amount, 0),
           entryCount: matchingEntries.length,
+          expensesByDay: matchingEntries.map(({ day, amount }) => ({ day, amount })),
         };
       }),
     };
@@ -637,6 +640,7 @@ export function QuarterlyExpenseWorkspace({
       allocation: bucketMonths.some((row) => row.allocationCount > 0)
         ? bucketMonths.reduce((sum, row) => sum + row.amount, 0)
         : null,
+      expensesByDay: bucketMonths.flatMap((row) => row.expensesByDay),
       expenses: bucketMonths.some((row) => row.entryCount > 0)
         ? bucketMonths.reduce((sum, row) => sum + row.committed, 0)
         : null,
