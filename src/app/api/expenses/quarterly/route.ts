@@ -234,6 +234,20 @@ async function readCycle(supabase: Supabase, cycleId: string) {
   return (data ?? null) as CycleRow | null;
 }
 
+async function readAnalysisPages<T>(
+  query: (from: number, to: number) => PromiseLike<{ data: T[] | null; error: { message: string } | null }>,
+) {
+  const pageSize = 500;
+  const rows: T[] = [];
+  for (let from = 0; ; from += pageSize) {
+    const { data, error } = await query(from, from + pageSize - 1);
+    if (error) throw new Error(error.message);
+    const page = data ?? [];
+    rows.push(...page);
+    if (page.length < pageSize) return rows;
+  }
+}
+
 export async function GET(request: Request) {
   try {
     const user = await getUserContext();
@@ -339,6 +353,56 @@ export async function GET(request: Request) {
         },
         { headers: { "Cache-Control": "no-store" } },
       );
+    }
+
+    if (params.get("analytics") === "1") {
+      const scope = {
+        countries,
+        country,
+        currencyCode: selectedCycle?.currency_code ?? currencyFor(country) ?? "USD",
+        nests: nests.map((nest) => ({
+          id: String(nest.nest_id),
+          code: nestCode(nest),
+          name: nest.nest_name,
+        })),
+        cycles,
+        selectedCycle,
+      };
+      const headers = { "Cache-Control": "no-store" };
+      if (!selectedCycle || !nests.length) return NextResponse.json(scope, { headers });
+
+      const nestIds = nests.map((nest) => nest.nest_id);
+      const [entries, allocationBuckets] = await Promise.all([
+        readAnalysisPages((from, to) => supabase
+          .from("app_expense_entries")
+          .select("expense_id, nest_id, allocation_id, expense_date, created_at, actual_amount, amount, status, summary_group, category, expense_type, gl_code")
+          .eq("cycle_id", selectedCycle.cycle_id)
+          .in("nest_id", nestIds)
+          .order("expense_id")
+          .range(from, to)),
+        readAnalysisPages((from, to) => supabase
+          .from("app_expense_allocation_buckets")
+          .select("allocation_id, nest_id, allocation_name")
+          .eq("cycle_id", selectedCycle.cycle_id)
+          .in("nest_id", nestIds)
+          .order("allocation_id")
+          .range(from, to)),
+      ]);
+
+      const allocationIds = allocationBuckets.map((bucket) => bucket.allocation_id);
+      const monthlyAllocations = [];
+      // Bound the allocation ID list in each query to keep request URLs short.
+      for (let offset = 0; offset < allocationIds.length; offset += 100) {
+        const ids = allocationIds.slice(offset, offset + 100);
+        const rows = await readAnalysisPages((from, to) => supabase
+          .from("app_expense_allocation_months")
+          .select("allocation_id, month_start, allocated_amount")
+          .in("allocation_id", ids)
+          .order("monthly_allocation_id")
+          .range(from, to));
+        monthlyAllocations.push(...rows);
+      }
+      return NextResponse.json({ ...scope, entries, allocationBuckets, monthlyAllocations }, { headers });
     }
 
     const cycleIds = cycles.map((cycle) => cycle.cycle_id);

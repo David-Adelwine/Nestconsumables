@@ -49,6 +49,7 @@ export function MonthlySpendChart({
   currency,
   formatAmount,
   onSelectMonth,
+  heightClass = "h-60",
 }: MonthlySpendChartProps) {
   const [chartType, setChartType] = useState<ChartType>("bar");
   const isComparison = chartType === "bar" || chartType === "line" || chartType === "area";
@@ -104,9 +105,10 @@ export function MonthlySpendChart({
           currency={currency}
           formatAmount={formatAmount}
           onSelectMonth={onSelectMonth}
+          heightClass={heightClass}
         />
       ) : hasAllocation || hasExpenses ? (
-        <div className="mt-3 h-60 w-full">
+        <div className={`mt-3 w-full ${heightClass}`}>
           <ResponsiveContainer width="100%" height="100%" minWidth={0}>
             <ComposedChart data={months} title="Monthly allocation and recorded expenses">
               <CartesianGrid vertical={false} stroke="#e2e8f0" strokeDasharray="3 3" />

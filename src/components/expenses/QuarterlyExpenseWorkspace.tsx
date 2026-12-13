@@ -4,8 +4,9 @@ import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "re
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { MonthlySpendChart } from "./MonthlySpendChart";
+import { FinanceSpendComparisons } from "./FinanceSpendComparisons";
 
-type WorkspaceMode = "planning" | "finance";
+type WorkspaceMode = "planning" | "finance" | "analysis";
 type TabName = "overview" | "plan" | "entries" | "budgets" | "fuel" | "catalog";
 type Row = Record<string, any>;
 
@@ -320,6 +321,7 @@ export function QuarterlyExpenseWorkspace({
   const [cycleId, setCycleId] = useState(initialCycleId);
   const [activeTab, setActiveTab] = useState<TabName>("overview");
   const [loading, setLoading] = useState(true);
+  const [analysisReloadCount, setAnalysisReloadCount] = useState(0);
   const [saving, setSaving] = useState(false);
   const [errorMessage, setErrorMessage] = useState("");
   const [successMessage, setSuccessMessage] = useState("");
@@ -345,6 +347,7 @@ export function QuarterlyExpenseWorkspace({
   const [customAllocationName, setCustomAllocationName] = useState("");
 
   const isFinance = mode === "finance";
+  const isAnalysis = mode === "analysis";
   const canManage = Boolean(data.permissions.canManageCountry);
   const canRecordNestIds = data.permissions.canRecordNestIds ?? [];
 
@@ -405,27 +408,29 @@ export function QuarterlyExpenseWorkspace({
     const params = new URLSearchParams();
     if (country) params.set("country", country);
     if (cycleId) params.set("cycleId", cycleId);
+    if (isAnalysis) params.set("analytics", "1");
     if (mode === "planning" && !workspaceOnly) params.set("directory", "1");
     const query = params.toString();
     return `/api/expenses/quarterly${query ? `?${query}` : ""}`;
-  }, [country, cycleId, mode, workspaceOnly]);
+  }, [country, cycleId, isAnalysis, mode, workspaceOnly]);
 
-  const loadData = useCallback(async () => {
+  const loadData = useCallback(async (signal?: AbortSignal) => {
     setLoading(true);
     setErrorMessage("");
 
     try {
-      const response = await fetch(requestUrl, { cache: "no-store" });
+      const response = await fetch(requestUrl, { cache: "no-store", signal });
       const body = await response.json();
 
       if (!response.ok) {
         throw new Error(body.error || "Unable to load quarterly expense data.");
       }
 
+      if (signal?.aborted) return;
       const next = { ...EMPTY_DATA, ...body } as WorkspaceData;
       setData(next);
 
-      if (!country && next.country) setCountry(next.country);
+      if (!isAnalysis && !country && next.country) setCountry(next.country);
 
       if (
         !cycleId &&
@@ -435,19 +440,22 @@ export function QuarterlyExpenseWorkspace({
         setCycleId(String(next.selectedCycle.cycle_id));
       }
     } catch (error) {
+      if (signal?.aborted) return;
       setErrorMessage(
         error instanceof Error
           ? error.message
           : "Unable to load quarterly expense data.",
       );
     } finally {
-      setLoading(false);
+      if (!signal?.aborted) setLoading(false);
     }
-  }, [requestUrl, country, cycleId, mode, workspaceOnly]);
+  }, [requestUrl, country, cycleId, isAnalysis, mode, workspaceOnly]);
 
   useEffect(() => {
-    void loadData();
-  }, [loadData]);
+    const controller = new AbortController();
+    void loadData(controller.signal);
+    return () => controller.abort();
+  }, [loadData, analysisReloadCount]);
 
   async function submitAction(
     action: string,
@@ -590,6 +598,7 @@ export function QuarterlyExpenseWorkspace({
       day,
       allocationId: String(entry.allocation_id ?? ""),
       nestId: String(entry.nest_id ?? ""),
+      category: text(entry.summary_group || entry.category || entry.expense_type || entry.gl_code, "Unassigned"),
       amount: numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
     }];
   });
@@ -905,11 +914,291 @@ function refreshButton() {
     <button
       type="button"
       className={buttonSecondary}
-      onClick={() => void loadData()}
+      onClick={() => {
+        if (isAnalysis) setAnalysisReloadCount((count) => count + 1);
+        else void loadData();
+      }}
       disabled={loading || saving}
     >
       Refresh data
     </button>
+  );
+}
+
+function analysisNestField(countryCode: string, disabled = false) {
+  return (
+    <Field label="Nest">
+      <select
+        className={selectClass}
+        value={disabled ? "" : monthlyControlNestId}
+        disabled={disabled}
+        onChange={(event) => {
+          setMonthlyControlNestChoice(event.target.value);
+          setMonthlyControlCategoryChoice("all");
+        }}
+      >
+        <option value="">Select a nest</option>
+        <option value="all">All nests in {countryCode}</option>
+        {data.nests.map((nest) => {
+          const nestId = String(getNestId(nest) ?? "");
+          return (
+            <option key={nestId} value={nestId}>
+              {isAnalysis && typeof nest === "object" && nest.code ? `${nest.code} · ` : ""}
+              {getNestLabel(nest)}
+            </option>
+          );
+        })}
+      </select>
+    </Field>
+  );
+}
+
+function monthlyAnalysis() {
+  if (!selectedCycle) return null;
+  return (
+    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <div className="mb-4">
+        <SectionHeading
+          eyebrow="Budget and actual spend"
+          title={isAnalysis ? "Quarterly spending analysis" : "Monthly allocation details"}
+          description={isAnalysis
+            ? "Compare allocation and expenses across the quarter. Use Period to update the spending breakdown and comparisons."
+            : "Filter planned allocations and recorded expenses together by nest, month, and budget category. Expand the matching details when you need the breakdown."}
+        />
+      </div>
+      <div className={cx("grid gap-3 rounded-xl border border-violet-100 bg-violet-50/50 p-4 sm:grid-cols-2", !isAnalysis && "xl:grid-cols-3")}>
+        {!isAnalysis && analysisNestField(country)}
+        <Field label="Period">
+          <select
+            className={selectClass}
+            value={activeSpendPeriod}
+            onChange={(event) => setSelectedSpendMonth(event.target.value)}
+          >
+            <option value="quarter">Full quarter · total budget and spend</option>
+            {quarterMonths.map((month) => <option key={`spend-period-${month.value}`} value={month.value}>{month.label}</option>)}
+          </select>
+        </Field>
+        <Field label="Budget category">
+          <select
+            className={selectClass}
+            value={activeMonthlyCategory}
+            onChange={(event) => setMonthlyControlCategoryChoice(event.target.value)}
+            disabled={!monthlyControlNestId}
+          >
+            <option value="all">All categories</option>
+            {monthlyCategoryOptions.map((category) => <option key={`monthly-category-${category}`} value={category}>{category}</option>)}
+          </select>
+        </Field>
+      </div>
+      {!monthlyControlNestId ? (
+        <div className="mt-4 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-sm text-slate-600">
+          Select a nest or all nests to see the quarter total, monthly spend, and category breakdown.
+        </div>
+      ) : (
+        <>
+          <MonthlySpendChart
+            months={monthlySpendChartData}
+            heightClass={isAnalysis ? "h-72 lg:h-96" : undefined}
+            currency={currency}
+            formatAmount={(value) => money(value, currency)}
+            onSelectMonth={(month) => {
+              setSelectedSpendMonth(month);
+              if (monthlySpendDetailsRef.current) monthlySpendDetailsRef.current.open = true;
+            }}
+          />
+          {unmatchedMonthlyEntries.length > 0 && (
+            <p className="mt-3 text-sm text-slate-600">
+              Expenses without a matching budget category for {monthlySpendPeriodLabel.toLowerCase()}:{" "}
+              <strong className="text-slate-900">
+                {money(unmatchedMonthlyEntries.reduce((sum, entry) => sum + entry.amount, 0), currency)}
+              </strong>{" "}
+              across {unmatchedMonthlyEntries.length} {unmatchedMonthlyEntries.length === 1 ? "entry" : "entries"}.
+            </p>
+          )}
+        <details ref={monthlySpendDetailsRef} className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
+          <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-3 marker:hidden">
+            <span className="min-w-0">
+              <span className="font-semibold text-slate-900">{monthlyControlNestId === "all" ? `All nests · ${country || data.country}` : nestName(monthlyControlNestId)}</span>
+              <span className="ml-2 text-sm text-slate-600">{monthlySpendPeriodLabel} · {text(selectedCycle.label, `Q${selectedCycle.quarter} ${selectedCycle.fiscal_year}`)}</span>
+            </span>
+            <span className="flex flex-wrap items-center gap-3 text-sm">
+              <span className="text-slate-600">Budget <strong className="text-slate-900">{money(monthlyNestAllocation, currency)}</strong></span>
+              <span className="text-amber-800">Spent <strong>{money(monthlyNestCommitted, currency)}</strong></span>
+              <span className="rounded-full bg-violet-50 px-3 py-1 text-xs font-semibold text-violet-800 ring-1 ring-inset ring-violet-200">
+                {activeMonthlyCategory === "all" ? `${monthlySpendRows.length} ${monthlySpendRows.length === 1 ? "category" : "categories"}` : activeMonthlyCategory}
+              </span>
+            </span>
+          </summary>
+          <div className="border-t border-slate-100 p-4">
+          <div className="grid gap-3 sm:grid-cols-3">
+            <div className="rounded-xl border border-slate-200 bg-white p-4">
+              <p className="text-xs font-bold uppercase tracking-wide text-slate-500">{activeSpendPeriod === "quarter" ? "Quarter budget" : "Monthly budget"}</p>
+              <p className="mt-2 text-xl font-bold tracking-tight text-slate-950">{money(monthlyNestAllocation, currency)}</p>
+              <p className="mt-1 text-xs text-slate-500">{activeMonthlyCategory === "all" ? "Across the selected nest scope" : activeMonthlyCategory}</p>
+            </div>
+            <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
+              <p className="text-xs font-bold uppercase tracking-wide text-amber-800">{activeSpendPeriod === "quarter" ? "Quarter expenses" : "Monthly expenses"}</p>
+              <p className="mt-2 text-xl font-bold tracking-tight text-amber-950">{money(monthlyNestCommitted, currency)}</p>
+              <p className="mt-1 text-xs text-amber-800">Includes recorded and entries awaiting review</p>
+            </div>
+            <div className={cx(
+              "rounded-xl border p-4",
+              monthlyNestAllocation === 0
+                ? "border-slate-200 bg-slate-50"
+                : monthlyNestBalance < 0
+                  ? "border-rose-200 bg-rose-50/70"
+                  : "border-emerald-200 bg-emerald-50/70",
+            )}>
+              <p className={cx(
+                "text-xs font-bold uppercase tracking-wide",
+                monthlyNestAllocation === 0 ? "text-slate-600" : monthlyNestBalance < 0 ? "text-rose-800" : "text-emerald-800",
+              )}>Balance remaining</p>
+              <p className={cx(
+                "mt-2 text-xl font-bold tracking-tight",
+                monthlyNestAllocation > 0 && monthlyNestBalance < 0 ? "text-rose-950" : "text-emerald-950",
+              )}>{monthlyNestAllocation > 0 ? money(monthlyNestBalance, currency) : "—"}</p>
+              <p className="mt-1 text-xs text-slate-600">
+                {monthlyNestAllocation === 0
+                  ? monthlyNestCommitted > 0 ? "No budget set for this selection" : "No budget set"
+                  : monthlyNestBalance < 0 ? "Expenses exceed the selected budget" : "Available in the selected budget"}
+              </p>
+            </div>
+          </div>
+
+          {monthlySpendRows.length ? (
+              <div className="mt-4">
+                <TableWrap>
+                  <table className="min-w-[900px] w-full border-collapse text-sm">
+                    <thead className="bg-violet-50/60 text-left text-xs font-bold uppercase tracking-wide text-slate-600">
+                      <tr>
+                        {monthlyControlNestId === "all" && <Th>Nest</Th>}
+                        <Th>Budget category</Th>
+                        <Th>{activeSpendPeriod === "quarter" ? "Quarter budget" : "Monthly budget"}</Th>
+                        <Th>Expenses entered</Th>
+                        <Th>Entries</Th>
+                        <Th>Balance left</Th>
+                        <Th>Used</Th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {monthlySpendRows.map((row) => (
+                        <tr key={row.key} className="border-t border-slate-100">
+                          {monthlyControlNestId === "all" && <Td className="font-semibold text-slate-900">{nestName(row.nestId)}</Td>}
+                          <Td className="font-semibold text-slate-900">{row.name}</Td>
+                          <Td>{money(row.amount, currency)}</Td>
+                          <Td>{money(row.committed, currency)}</Td>
+                          <Td>{row.entryCount}</Td>
+                          <Td className={row.hasAllocation ? row.balance < 0 ? "font-bold text-rose-700" : "font-bold text-emerald-700" : "text-slate-500"}>{row.hasAllocation ? money(row.balance, currency) : "No budget set"}</Td>
+                          <Td>{row.amount > 0 ? `${row.utilization.toFixed(1)}%` : "No limit set"}</Td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </TableWrap>
+              </div>
+          ) : (
+            <div className="mt-4"><EmptyState>No allocations or expense entries match this selection.</EmptyState></div>
+          )}
+          </div>
+        </details>
+        </>
+      )}
+    </section>
+  );
+}
+
+if (isAnalysis) {
+  const analysisCountry = country || data.country;
+  const isLoadedSelection = Boolean(
+    analysisCountry && data.country === analysisCountry &&
+    (!cycleId || String(data.selectedCycle?.cycle_id) === cycleId),
+  );
+  const canAnalyzeQuarter = isLoadedSelection && !loading && !errorMessage && Boolean(selectedCycle);
+  return (
+    <div className="mx-auto max-w-7xl space-y-5">
+      <header>
+        <h1 className="text-3xl font-bold tracking-tight text-slate-950">Finance dashboard</h1>
+        <p className="mt-2 text-sm text-slate-600">Review quarterly allocations, spending, and remaining budgets by nest.</p>
+      </header>
+      <section aria-label="Finance filters" className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-3">
+        <Field label="Country">
+          <select
+            className={selectClass}
+            value={analysisCountry}
+            disabled={!data.countries.length}
+            onChange={(event) => {
+              setCountry(event.target.value);
+              setCycleId("");
+              setMonthlyControlNestChoice("");
+              setMonthlyControlCategoryChoice("all");
+              setSelectedSpendMonth("quarter");
+            }}
+          >
+            <option value="" disabled>Select a country</option>
+            {data.countries.map((item) => {
+              const value = String(getCountryValue(item) ?? "");
+              return value ? <option key={value} value={value}>{getCountryLabel(item, value)}</option> : null;
+            })}
+          </select>
+        </Field>
+        <Field label="Quarter">
+          <select
+            className={selectClass}
+            value={cycleId || (isLoadedSelection ? String(selectedCycle?.cycle_id ?? "") : "")}
+            disabled={data.country !== analysisCountry || !data.cycles.length}
+            onChange={(event) => {
+              setCycleId(event.target.value);
+              setMonthlyControlCategoryChoice("all");
+              setSelectedSpendMonth("quarter");
+            }}
+          >
+            <option value="" disabled>Select a quarter</option>
+            {data.country === analysisCountry && data.cycles.map((cycle) => (
+              <option key={cycle.cycle_id} value={cycle.cycle_id}>
+                {cycle.fiscal_year} Q{cycle.quarter} · {statusLabel(cycle.status)}
+              </option>
+            ))}
+          </select>
+        </Field>
+        {analysisNestField(analysisCountry, !canAnalyzeQuarter || !data.nests.length)}
+      </section>
+      {errorMessage ? (
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
+          <span>{errorMessage}</span>
+          {refreshButton()}
+        </div>
+      ) : loading || (analysisCountry && !isLoadedSelection) ? (
+        <p role="status" className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">Loading quarterly analysis…</p>
+      ) : !analysisCountry ? (
+        <EmptyState>{data.countries.length ? "Select a country to view its quarters." : "No countries are available for your account."}</EmptyState>
+      ) : !selectedCycle ? (
+        <EmptyState>No quarters are available for this country.</EmptyState>
+      ) : !data.nests.length ? (
+        <EmptyState>No nests are available for this country.</EmptyState>
+      ) : (
+        <>
+          {monthlyAnalysis()}
+          <FinanceSpendComparisons
+            entries={monthlyEntries}
+            categories={data.allocationBuckets.map((bucket) => ({
+              id: String(bucket.allocation_id),
+              label: text(bucket.allocation_name, "Unassigned"),
+            }))}
+            nests={data.nests.map((nest) => ({
+              id: String(getNestId(nest)),
+              label: typeof nest === "object" && nest.code
+                ? `${nest.code} · ${getNestLabel(nest)}`
+                : getNestLabel(nest),
+            }))}
+            nestId={monthlyControlNestId || "all"}
+            period={activeSpendPeriod}
+            periodLabel={monthlySpendPeriodLabel}
+            currency={currency}
+            formatAmount={(amount) => money(amount, currency)}
+          />
+        </>
+      )}
+    </div>
   );
 }
 
@@ -1712,169 +2001,7 @@ return (
           </section>
         )}
 
-        {selectedCycle && (
-          <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-            <div className="mb-4">
-              <SectionHeading
-                eyebrow="Budget and actual spend"
-                title="Monthly allocation details"
-                description="Filter planned allocations and recorded expenses together by nest, month, and budget category. Expand the matching details when you need the breakdown."
-              />
-            </div>
-            <div className="grid gap-3 rounded-xl border border-violet-100 bg-violet-50/50 p-4 sm:grid-cols-2 xl:grid-cols-3">
-              <Field label="Nest">
-                <select
-                  className={selectClass}
-                  value={monthlyControlNestId}
-                  onChange={(event) => {
-                    setMonthlyControlNestChoice(event.target.value);
-                    setMonthlyControlCategoryChoice("all");
-                  }}
-                >
-                  <option value="">Select a nest</option>
-                  <option value="all">All nests in {country}</option>
-                  {data.nests.map((nest, index) => {
-                    const nestId = String(getNestId(nest) ?? "");
-                    return <option key={`spend-nest-${nestId}-${index}`} value={nestId}>{nestName(nestId)}</option>;
-                  })}
-                </select>
-              </Field>
-              <Field label="Period">
-                <select
-                  className={selectClass}
-                  value={activeSpendPeriod}
-                  onChange={(event) => setSelectedSpendMonth(event.target.value)}
-                >
-                  <option value="quarter">Full quarter · total budget and spend</option>
-                  {quarterMonths.map((month) => <option key={`spend-period-${month.value}`} value={month.value}>{month.label}</option>)}
-                </select>
-              </Field>
-              <Field label="Budget category">
-                <select
-                  className={selectClass}
-                  value={activeMonthlyCategory}
-                  onChange={(event) => setMonthlyControlCategoryChoice(event.target.value)}
-                  disabled={!monthlyControlNestId}
-                >
-                  <option value="all">All categories</option>
-                  {monthlyCategoryOptions.map((category) => <option key={`monthly-category-${category}`} value={category}>{category}</option>)}
-                </select>
-              </Field>
-            </div>
-            {!monthlyControlNestId ? (
-              <div className="mt-4 rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-5 text-sm text-slate-600">
-                Select a nest or all nests to see the quarter total, monthly spend, and category breakdown.
-              </div>
-            ) : (
-              <>
-                <MonthlySpendChart
-                  months={monthlySpendChartData}
-                  currency={currency}
-                  formatAmount={(value) => money(value, currency)}
-                  onSelectMonth={(month) => {
-                    setSelectedSpendMonth(month);
-                    if (monthlySpendDetailsRef.current) monthlySpendDetailsRef.current.open = true;
-                  }}
-                />
-                {unmatchedMonthlyEntries.length > 0 && (
-                  <p className="mt-3 text-sm text-slate-600">
-                    Expenses without a matching budget category for {monthlySpendPeriodLabel.toLowerCase()}:{" "}
-                    <strong className="text-slate-900">
-                      {money(unmatchedMonthlyEntries.reduce((sum, entry) => sum + entry.amount, 0), currency)}
-                    </strong>{" "}
-                    across {unmatchedMonthlyEntries.length} {unmatchedMonthlyEntries.length === 1 ? "entry" : "entries"}.
-                  </p>
-                )}
-              <details ref={monthlySpendDetailsRef} className="mt-4 overflow-hidden rounded-xl border border-slate-200 bg-white">
-                <summary className="flex cursor-pointer list-none flex-wrap items-center justify-between gap-3 bg-slate-50 px-4 py-3 marker:hidden">
-                  <span className="min-w-0">
-                    <span className="font-semibold text-slate-900">{monthlyControlNestId === "all" ? `All nests · ${country}` : nestName(monthlyControlNestId)}</span>
-                    <span className="ml-2 text-sm text-slate-600">{monthlySpendPeriodLabel} · {text(selectedCycle.label, `Q${selectedCycle.quarter} ${selectedCycle.fiscal_year}`)}</span>
-                  </span>
-                  <span className="flex flex-wrap items-center gap-3 text-sm">
-                    <span className="text-slate-600">Budget <strong className="text-slate-900">{money(monthlyNestAllocation, currency)}</strong></span>
-                    <span className="text-amber-800">Spent <strong>{money(monthlyNestCommitted, currency)}</strong></span>
-                    <span className="rounded-full bg-violet-50 px-3 py-1 text-xs font-semibold text-violet-800 ring-1 ring-inset ring-violet-200">
-                      {activeMonthlyCategory === "all" ? `${monthlySpendRows.length} ${monthlySpendRows.length === 1 ? "category" : "categories"}` : activeMonthlyCategory}
-                    </span>
-                  </span>
-                </summary>
-                <div className="border-t border-slate-100 p-4">
-                <div className="grid gap-3 sm:grid-cols-3">
-                  <div className="rounded-xl border border-slate-200 bg-white p-4">
-                    <p className="text-xs font-bold uppercase tracking-wide text-slate-500">{activeSpendPeriod === "quarter" ? "Quarter budget" : "Monthly budget"}</p>
-                    <p className="mt-2 text-xl font-bold tracking-tight text-slate-950">{money(monthlyNestAllocation, currency)}</p>
-                    <p className="mt-1 text-xs text-slate-500">{activeMonthlyCategory === "all" ? "Across the selected nest scope" : activeMonthlyCategory}</p>
-                  </div>
-                  <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
-                    <p className="text-xs font-bold uppercase tracking-wide text-amber-800">{activeSpendPeriod === "quarter" ? "Quarter expenses" : "Monthly expenses"}</p>
-                    <p className="mt-2 text-xl font-bold tracking-tight text-amber-950">{money(monthlyNestCommitted, currency)}</p>
-                    <p className="mt-1 text-xs text-amber-800">Includes recorded and entries awaiting review</p>
-                  </div>
-                  <div className={cx(
-                    "rounded-xl border p-4",
-                    monthlyNestAllocation === 0
-                      ? "border-slate-200 bg-slate-50"
-                      : monthlyNestBalance < 0
-                        ? "border-rose-200 bg-rose-50/70"
-                        : "border-emerald-200 bg-emerald-50/70",
-                  )}>
-                    <p className={cx(
-                      "text-xs font-bold uppercase tracking-wide",
-                      monthlyNestAllocation === 0 ? "text-slate-600" : monthlyNestBalance < 0 ? "text-rose-800" : "text-emerald-800",
-                    )}>Balance remaining</p>
-                    <p className={cx(
-                      "mt-2 text-xl font-bold tracking-tight",
-                      monthlyNestAllocation > 0 && monthlyNestBalance < 0 ? "text-rose-950" : "text-emerald-950",
-                    )}>{monthlyNestAllocation > 0 ? money(monthlyNestBalance, currency) : "—"}</p>
-                    <p className="mt-1 text-xs text-slate-600">
-                      {monthlyNestAllocation === 0
-                        ? monthlyNestCommitted > 0 ? "No budget set for this selection" : "No budget set"
-                        : monthlyNestBalance < 0 ? "Expenses exceed the selected budget" : "Available in the selected budget"}
-                    </p>
-                  </div>
-                </div>
-
-                {monthlySpendRows.length ? (
-                    <div className="mt-4">
-                      <TableWrap>
-                        <table className="min-w-[900px] w-full border-collapse text-sm">
-                          <thead className="bg-violet-50/60 text-left text-xs font-bold uppercase tracking-wide text-slate-600">
-                            <tr>
-                              {monthlyControlNestId === "all" && <Th>Nest</Th>}
-                              <Th>Budget category</Th>
-                              <Th>{activeSpendPeriod === "quarter" ? "Quarter budget" : "Monthly budget"}</Th>
-                              <Th>Expenses entered</Th>
-                              <Th>Entries</Th>
-                              <Th>Balance left</Th>
-                              <Th>Used</Th>
-                            </tr>
-                          </thead>
-                          <tbody>
-                            {monthlySpendRows.map((row) => (
-                              <tr key={row.key} className="border-t border-slate-100">
-                                {monthlyControlNestId === "all" && <Td className="font-semibold text-slate-900">{nestName(row.nestId)}</Td>}
-                                <Td className="font-semibold text-slate-900">{row.name}</Td>
-                                <Td>{money(row.amount, currency)}</Td>
-                                <Td>{money(row.committed, currency)}</Td>
-                                <Td>{row.entryCount}</Td>
-                                <Td className={row.hasAllocation ? row.balance < 0 ? "font-bold text-rose-700" : "font-bold text-emerald-700" : "text-slate-500"}>{row.hasAllocation ? money(row.balance, currency) : "No budget set"}</Td>
-                                <Td>{row.amount > 0 ? `${row.utilization.toFixed(1)}%` : "No limit set"}</Td>
-                              </tr>
-                            ))}
-                          </tbody>
-                        </table>
-                      </TableWrap>
-                    </div>
-                ) : (
-                  <div className="mt-4"><EmptyState>No allocations or expense entries match this selection.</EmptyState></div>
-                )}
-                </div>
-              </details>
-              </>
-            )}
-          </section>
-        )}
+        {monthlyAnalysis()}
 
         {isFinance && (
           <>

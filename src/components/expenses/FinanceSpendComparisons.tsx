@@ -1,0 +1,171 @@
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ReferenceLine,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+
+type ComparisonEntry = {
+  allocationId: string;
+  nestId: string;
+  category: string;
+  month: string;
+  amount: number;
+};
+
+type NamedRow = { id: string; label: string };
+type SpendingRow = NamedRow & { amount: number | null; entryCount: number };
+
+type FinanceSpendComparisonsProps = {
+  entries: ComparisonEntry[];
+  categories: NamedRow[];
+  nests: NamedRow[];
+  nestId: string;
+  period: string;
+  periodLabel: string;
+  currency: string;
+  formatAmount: (amount: number) => string;
+};
+
+const compact = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1, notation: "compact" });
+
+function bySpend(a: SpendingRow, b: SpendingRow) {
+  return (b.amount ?? -Infinity) - (a.amount ?? -Infinity) || a.label.localeCompare(b.label);
+}
+
+function SpendComparison({
+  title, detail, rows, color, currency, formatAmount,
+}: {
+  title: string;
+  detail: string;
+  rows: SpendingRow[];
+  color: string;
+  currency: string;
+  formatAmount: (amount: number) => string;
+}) {
+  const chartRows = rows.filter((row) => row.amount !== null);
+  const chartHeight = Math.max(150, chartRows.length * 34 + 40);
+
+  return (
+    <section aria-label={title} className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+      <h2 className="text-lg font-bold text-slate-950">{title}</h2>
+      <p className="mt-1 text-sm text-slate-600">{detail}{currency ? ` · ${currency}` : ""}</p>
+      {chartRows.length ? (
+        <div className="mt-3 max-h-[28rem] overflow-y-auto">
+          <div className="w-full" style={{ height: chartHeight }}>
+            <ResponsiveContainer width="100%" height="100%" minWidth={0}>
+              <BarChart data={chartRows} layout="vertical" title={title} margin={{ left: 0, right: 14 }}>
+                <CartesianGrid horizontal={false} stroke="#e2e8f0" strokeDasharray="3 3" />
+                <XAxis
+                  type="number"
+                  domain={([min, max]) => [Math.min(0, min), min === 0 && max === 0 ? 1 : Math.max(0, max)]}
+                  tickFormatter={(value: number) => compact.format(value)}
+                  tickLine={false}
+                  tick={{ fill: "#475569", fontSize: 11 }}
+                />
+                <YAxis
+                  type="category"
+                  dataKey="label"
+                  width={125}
+                  interval={0}
+                  tickFormatter={(label: string) => label.length > 19 ? `${label.slice(0, 18)}…` : label}
+                  tickLine={false}
+                  axisLine={false}
+                  tick={{ fill: "#334155", fontSize: 12 }}
+                />
+                <ReferenceLine x={0} stroke="#94a3b8" />
+                <Tooltip
+                  cursor={{ fill: "#f1f5f9" }}
+                  formatter={(value) => typeof value === "number" ? formatAmount(value) : value}
+                />
+                <Bar dataKey="amount" name="Recorded expenses" fill={color} maxBarSize={22} isAnimationActive={false} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      ) : (
+        <p className="mt-4 rounded-xl bg-slate-50 p-4 text-sm text-slate-600">
+          No expenses were recorded for this selection.
+        </p>
+      )}
+      {rows.length > 0 && (
+        <details className="mt-3 border-t border-slate-100 pt-3">
+          <summary className="cursor-pointer text-sm font-semibold text-violet-800">View exact amounts</summary>
+          <table className="mt-2 w-full table-auto text-sm">
+            <caption className="sr-only">{title} · {detail}</caption>
+            <thead className="text-slate-600">
+              <tr>
+                <th scope="col" className="py-1 text-left font-medium">Name</th>
+                <th scope="col" className="py-1 text-right font-medium">Expenses</th>
+                <th scope="col" className="py-1 pl-3 text-right font-medium">Entries</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.map((row) => (
+                <tr key={row.id} className="border-t border-slate-100">
+                  <th scope="row" className="py-2 pr-2 text-left font-medium text-slate-800">{row.label}</th>
+                  <td className="py-2 text-right text-slate-800">{row.amount === null ? "No entries" : formatAmount(row.amount)}</td>
+                  <td className="py-2 pl-3 text-right text-slate-600">{row.entryCount}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </details>
+      )}
+    </section>
+  );
+}
+
+export function FinanceSpendComparisons({
+  entries, categories, nests, nestId, period, periodLabel, currency, formatAmount,
+}: FinanceSpendComparisonsProps) {
+  const labelsByAllocation = new Map(categories.map(({ id, label }) => [id, label]));
+  const spendingByNest = new Map<string, SpendingRow>(nests.map((nest) => [
+    nest.id, { ...nest, amount: null, entryCount: 0 },
+  ]));
+  const spendingByCategory = new Map<string, SpendingRow>();
+
+  for (const entry of entries) {
+    if (period !== "quarter" && entry.month !== period.slice(0, 7)) continue;
+    const nest = spendingByNest.get(entry.nestId);
+    if (!nest) continue;
+
+    nest.amount = (nest.amount ?? 0) + entry.amount;
+    nest.entryCount += 1;
+
+    if (nestId !== "all" && entry.nestId !== nestId) continue;
+    const label = (labelsByAllocation.get(entry.allocationId) ?? entry.category).trim() || "Unassigned";
+    const id = label.toLowerCase();
+    const category = spendingByCategory.get(id) ?? { id, label, amount: 0, entryCount: 0 };
+    category.amount = (category.amount ?? 0) + entry.amount;
+    category.entryCount += 1;
+    spendingByCategory.set(id, category);
+  }
+
+  const categoryScope = spendingByNest.get(nestId)?.label ?? "All available nests";
+
+  return (
+    <div className="grid gap-5 xl:grid-cols-2">
+      <SpendComparison
+        title="Spending by category"
+        detail={`${periodLabel} · ${categoryScope}`}
+        rows={[...spendingByCategory.values()].sort(bySpend)}
+        color="#7c3aed"
+        currency={currency}
+        formatAmount={formatAmount}
+      />
+      <SpendComparison
+        title="Spending by nest"
+        detail={`${periodLabel} · All available nests`}
+        rows={[...spendingByNest.values()].sort(bySpend)}
+        color="#0f766e"
+        currency={currency}
+        formatAmount={formatAmount}
+      />
+    </div>
+  );
+}

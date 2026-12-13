@@ -29,6 +29,7 @@ export type MonthlySpendChartProps = {
   currency: string;
   formatAmount: (amount: number) => string;
   onSelectMonth: (month: string) => void;
+  heightClass?: string;
 };
 
 export type AnalysisKind = "candlestick" | "ohlc" | "waterfall" | "pie" | "donut" | "scatter";
@@ -88,7 +89,7 @@ function BalanceTooltip({ title, values }: { title: string; values: Array<[strin
 }
 
 export function MonthlySpendAnalysisPlot({
-  kind, months, currency, formatAmount, onSelectMonth,
+  kind, months, currency, formatAmount, onSelectMonth, heightClass = "h-60",
 }: MonthlySpendChartProps & { kind: AnalysisKind }) {
   const hasAllocation = months.some(({ allocation }) => allocation !== null);
   const moneyAxis = {
@@ -248,7 +249,7 @@ export function MonthlySpendAnalysisPlot({
     <>
       <p className="mt-2 text-sm text-slate-600">{descriptions[kind]}</p>
       {chart ? (
-        <div className="mt-3 h-60 w-full">
+        <div className={`mt-3 w-full ${heightClass}`}>
           <ResponsiveContainer width="100%" height="100%" minWidth={0}>{chart}</ResponsiveContainer>
         </div>
       ) : <p className="mt-3 text-sm text-slate-600">{emptyMessage}</p>}
