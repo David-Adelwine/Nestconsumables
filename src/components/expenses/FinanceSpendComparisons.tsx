@@ -25,6 +25,8 @@ type SpendingRow = NamedRow & { amount: number | null; entryCount: number };
 
 type FinanceSpendComparisonsProps = {
   overview: ReactNode;
+  historicalBasis: boolean;
+  workbookAnalysis: ReactNode;
   entries: ComparisonEntry[];
   categories: Array<NamedRow & { nestId: string }>;
   monthlyAllocations: Array<{ allocationId: string; month: string; amount: number }>;
@@ -129,7 +131,7 @@ function SpendComparison({
 }
 
 export function FinanceSpendComparisons({
-  overview, entries, categories, monthlyAllocations, quarterlyAllocations, nests, nestId, period,
+  overview, historicalBasis, workbookAnalysis, entries, categories, monthlyAllocations, quarterlyAllocations, nests, nestId, period,
   periodLabel, currency, formatAmount, comparisonNestIds, onComparisonNestIdsChange,
 }: FinanceSpendComparisonsProps) {
   const categoriesByAllocation = new Map(categories.map((category) => [category.id, category]));
@@ -141,7 +143,7 @@ export function FinanceSpendComparisons({
 
 
   for (const entry of entries) {
-    if (period !== "quarter" && entry.month !== period.slice(0, 7)) continue;
+    if (period !== "quarter" && entry.month !== (period === "unspecified" ? period : period.slice(0, 7))) continue;
     const nest = spendingByNest.get(entry.nestId);
     if (!nest) continue;
 
@@ -149,7 +151,7 @@ export function FinanceSpendComparisons({
     nest.entryCount += 1;
 
     const datedExpenses = expensesByNest.get(entry.nestId) ?? [];
-    datedExpenses.push({ day: entry.day, amount: entry.amount });
+    if (entry.day) datedExpenses.push({ day: entry.day, amount: entry.amount });
     expensesByNest.set(entry.nestId, datedExpenses);
 
     if (nestId !== "all" && entry.nestId !== nestId) continue;
@@ -193,7 +195,7 @@ export function FinanceSpendComparisons({
   const balance = Math.round((allocation - spending) * 100) / 100;
   const metrics = [
     { label: "Total allocation", value: hasAllocation ? formatAmount(allocation) : "—", detail: "Saved budgets for the period" },
-    { label: "Recorded expenses", value: hasSpending ? formatAmount(spending) : "—", detail: hasSpending ? "Includes entries awaiting review" : "No expenses recorded" },
+    { label: historicalBasis ? "Historical and recorded spend" : "Recorded expenses", value: hasSpending ? formatAmount(spending) : "—", detail: historicalBasis ? "Uses workbook history for nests with an applied import" : hasSpending ? "Includes entries awaiting review and received workbook orders" : "No expenses recorded" },
     { label: "Remaining balance", value: hasAllocation ? formatAmount(balance) : "—", detail: "Saved allocation less recorded expenses" },
     { label: "Budget used", value: allocation > 0 ? `${Math.round((spending / allocation) * 100)}%` : "—", detail: `${overviewRows.length} ${overviewRows.length === 1 ? "nest" : "nests"} · All categories` },
   ];
@@ -213,6 +215,7 @@ export function FinanceSpendComparisons({
           </article>
         ))}
       </section>
+      {workbookAnalysis}
       <div className="grid gap-5 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] xl:items-start">
         {overview}
         <SpendComparison

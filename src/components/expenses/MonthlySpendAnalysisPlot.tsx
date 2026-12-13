@@ -116,7 +116,7 @@ export function MonthlySpendAnalysisPlot({
     <SpendAnalysisPlot
       {...props}
       scope="month"
-      rows={months.map((month) => ({ ...month, shortLabel: monthName.format(new Date(month.value)) }))}
+      rows={months.map((month) => ({ ...month, shortLabel: month.value === "unspecified" ? "Unspecified" : monthName.format(new Date(month.value)) }))}
       onSelect={onSelectMonth}
     />
   );

@@ -5,12 +5,21 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { MonthlySpendChart } from "./MonthlySpendChart";
 import { FinanceSpendComparisons } from "./FinanceSpendComparisons";
+import { WorkbookCostAnalysis } from "./WorkbookCostAnalysis";
+import { workbookCostMonth, type WorkbookCost } from "@/lib/expenses/workbook-costs";
 
 type WorkspaceMode = "planning" | "finance" | "analysis";
 type TabName = "overview" | "plan" | "entries" | "budgets" | "fuel" | "catalog";
 type Row = Record<string, any>;
 
+type WorkbookFinance = {
+  historicalNestIds: number[];
+  entries: WorkbookCost[];
+};
+
 type WorkspaceData = {
+  workbookFinance: WorkbookFinance | null;
+  workbookPlannedCosts: WorkbookCost[];
   countries: Array<Row | string>;
   country: string;
   currencyCode: string;
@@ -41,6 +50,8 @@ type WorkspaceData = {
 };
 
 const EMPTY_DATA: WorkspaceData = {
+  workbookFinance: null,
+  workbookPlannedCosts: [],
   countries: [],
   country: "",
   currencyCode: "",
@@ -318,6 +329,8 @@ export function QuarterlyExpenseWorkspace({
   workspaceOnly?: boolean;
 }) {
   const router = useRouter();
+  const [useWorkbookHistory, setUseWorkbookHistory] = useState(true);
+  const [workbookSpendKind, setWorkbookSpendKind] = useState("all");
   const [data, setData] = useState<WorkspaceData>(EMPTY_DATA);
   const [country, setCountry] = useState(initialCountry);
   const [cycleId, setCycleId] = useState(initialCycleId);
@@ -377,7 +390,7 @@ export function QuarterlyExpenseWorkspace({
       };
     });
   }, [selectedCycle]);
-  const activeSpendPeriod = selectedSpendMonth === "quarter" || quarterMonths.some((month) => month.value === selectedSpendMonth)
+  const activeSpendPeriod = selectedSpendMonth === "quarter" || (isAnalysis && selectedSpendMonth === "unspecified") || quarterMonths.some((month) => month.value === selectedSpendMonth)
     ? selectedSpendMonth
     : "quarter";
   const nestChoiceAvailable = data.nests.some((nest) => String(getNestId(nest)) === monthlyControlNestChoice);
@@ -592,7 +605,16 @@ export function QuarterlyExpenseWorkspace({
     (bucket) => activeMonthlyCategory === "all" || text(bucket.allocation_name, "Budget category") === activeMonthlyCategory,
   );
   const quarterMonthKeys = new Set(quarterMonths.map((month) => month.value.slice(0, 7)));
+  const historicalNestIds = new Set(data.workbookFinance?.historicalNestIds.map(String));
+  const workbookEntries = isAnalysis ? data.workbookFinance?.entries ?? [] : [];
+  const hasWorkbookCosts = workbookEntries.length > 0 || data.workbookPlannedCosts.length > 0;
+  const useHistoricalBasis = useWorkbookHistory && historicalNestIds.size > 0;
+  const workbookExpenses = workbookEntries.filter((entry) =>
+    entry.basis !== "committed" && (entry.basis !== "historical" || useHistoricalBasis)
+    && (workbookSpendKind === "all" || workbookSpendKind === entry.kind),
+  );
   const monthlyEntries = cycleEntries.flatMap((entry) => {
+    if (isAnalysis && (workbookSpendKind !== "all" || (useHistoricalBasis && historicalNestIds.has(String(entry.nest_id))))) return [];
     const day = String(entry.expense_date ?? entry.created_at ?? "").slice(0, 10);
     const month = day.slice(0, 7);
     if (!quarterMonthKeys.has(month) || ["rejected", "cancelled"].includes(String(entry.status))) return [];
@@ -606,6 +628,28 @@ export function QuarterlyExpenseWorkspace({
       amount: numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
     }];
   });
+  for (const entry of workbookExpenses) {
+    const day = entry.expense_date ?? "";
+    monthlyEntries.push({
+      month: day ? day.slice(0, 7) : "unspecified",
+      day,
+      allocationId: entry.allocation_id ?? "",
+      nestId: String(entry.nest_id),
+      category: entry.category,
+      amount: numberValue(entry.amount),
+    });
+  }
+  const scopeIncludesNest = (nestId: string) => monthlyControlNestId === "all" || monthlyControlNestId === nestId;
+  const scopedWorkbookCosts = isAnalysis
+    ? [...data.workbookPlannedCosts, ...workbookEntries].filter((entry) =>
+        scopeIncludesNest(String(entry.nest_id)) && (entry.basis !== "historical" || useHistoricalBasis)
+        && (workbookSpendKind === "all" || workbookSpendKind === entry.kind),
+      )
+    : [];
+  const hasUnspecifiedCosts = scopedWorkbookCosts.some((cost) => workbookCostMonth(cost.expense_date) === "unspecified");
+  const chartMonths = hasUnspecifiedCosts || monthlyEntries.some((entry) => entry.month === "unspecified" && scopeIncludesNest(entry.nestId))
+    ? [...quarterMonths, { value: "unspecified", label: "Month unspecified" }]
+    : quarterMonths;
   const monthlySpendByBucket = monthlySpendBuckets.map((bucket) => {
     const allocationId = String(bucket.allocation_id);
     const allocations = data.monthlyAllocations.filter((row) => String(row.allocation_id) === allocationId);
@@ -615,16 +659,16 @@ export function QuarterlyExpenseWorkspace({
       key: allocationId,
       name: text(bucket.allocation_name, "Budget category"),
       nestId: String(bucket.nest_id),
-      months: quarterMonths.map((month) => {
+      months: chartMonths.map((month) => {
         const matchingAllocations = allocations.filter((row) => String(row.month_start).slice(0, 10) === month.value);
-        const matchingEntries = entries.filter((entry) => entry.month === month.value.slice(0, 7));
+        const matchingEntries = entries.filter((entry) => entry.month === (month.value === "unspecified" ? month.value : month.value.slice(0, 7)));
         return {
           month: month.value,
           amount: matchingAllocations.reduce((sum, row) => sum + numberValue(row.allocated_amount), 0),
           allocationCount: matchingAllocations.length,
           committed: matchingEntries.reduce((sum, entry) => sum + entry.amount, 0),
           entryCount: matchingEntries.length,
-          expensesByDay: matchingEntries.map(({ day, amount }) => ({ day, amount })),
+          expensesByDay: matchingEntries.filter(({ day }) => day).map(({ day, amount }) => ({ day, amount })),
         };
       }),
     };
@@ -646,15 +690,18 @@ export function QuarterlyExpenseWorkspace({
       entryCount: selectedMonths.reduce((sum, month) => sum + month.entryCount, 0),
     };
   });
-  const monthlySpendChartData = quarterMonths.map((month, index) => {
+  const monthlySpendChartData = chartMonths.map((month, index) => {
+    const entries = isAnalysis && activeMonthlyCategory === "all"
+      ? monthlyEntries.filter((entry) => scopeIncludesNest(entry.nestId) && entry.month === (month.value === "unspecified" ? month.value : month.value.slice(0, 7)))
+      : null;
     const bucketMonths = monthlySpendByBucket.map((bucket) => bucket.months[index]);
     return {
       ...month,
       allocation: bucketMonths.some((row) => row.allocationCount > 0)
         ? bucketMonths.reduce((sum, row) => sum + row.amount, 0)
         : null,
-      expensesByDay: bucketMonths.flatMap((row) => row.expensesByDay),
-      expenses: bucketMonths.some((row) => row.entryCount > 0)
+      expensesByDay: entries ? entries.filter(({ day }) => day).map(({ day, amount }) => ({ day, amount })) : bucketMonths.flatMap((row) => row.expensesByDay),
+      expenses: entries ? (entries.length ? entries.reduce((sum, entry) => sum + entry.amount, 0) : null) : bucketMonths.some((row) => row.entryCount > 0)
         ? bucketMonths.reduce((sum, row) => sum + row.committed, 0)
         : null,
     };
@@ -665,7 +712,7 @@ export function QuarterlyExpenseWorkspace({
     ? monthlyEntries.filter((entry) =>
         !knownAllocationIds.has(entry.allocationId) &&
         (monthlyControlNestId === "all" ? visibleNestIds.has(entry.nestId) : entry.nestId === monthlyControlNestId) &&
-        (activeSpendPeriod === "quarter" || entry.month === activeSpendPeriod.slice(0, 7)),
+        (activeSpendPeriod === "quarter" || entry.month === (activeSpendPeriod === "unspecified" ? "unspecified" : activeSpendPeriod.slice(0, 7))),
       )
     : [];
   const monthlyNestAllocation = monthlySpendRows.reduce(
@@ -676,10 +723,17 @@ export function QuarterlyExpenseWorkspace({
     (sum, row) => sum + row.committed,
     0,
   );
-  const monthlyNestBalance = monthlyNestAllocation - monthlyNestCommitted;
+  const unmatchedSpend = isAnalysis ? unmatchedMonthlyEntries.reduce((sum, entry) => sum + entry.amount, 0) : 0;
+  const monthlyNestSpent = monthlyNestCommitted + unmatchedSpend;
+  const workbookPeriod = activeSpendPeriod === "unspecified" ? activeSpendPeriod : activeSpendPeriod.slice(0, 7);
+  const workbookCostsForPeriod = activeSpendPeriod === "quarter"
+    ? scopedWorkbookCosts
+    : scopedWorkbookCosts.filter((cost) => workbookCostMonth(cost.expense_date) === workbookPeriod);
+  const workbookCategories = new Map(data.allocationBuckets.map((bucket) => [String(bucket.allocation_id), text(bucket.allocation_name)]));
+  const monthlyNestBalance = monthlyNestAllocation - monthlyNestSpent;
   const monthlySpendPeriodLabel = activeSpendPeriod === "quarter"
     ? "Full quarter"
-    : quarterMonths.find((month) => month.value === activeSpendPeriod)?.label ?? "Selected month";
+    : chartMonths.find((month) => month.value === activeSpendPeriod)?.label ?? "Selected month";
 
   const summary = useMemo(() => {
     const allocated = currentAllocations.reduce(
@@ -967,7 +1021,7 @@ function spendPeriodField(disabled = false) {
         onChange={(event) => setSelectedSpendMonth(event.target.value)}
       >
         <option value="quarter">Full quarter</option>
-        {quarterMonths.map((month) => <option key={month.value} value={month.value}>{month.label}</option>)}
+        {chartMonths.map((month) => <option key={month.value} value={month.value}>{month.label}</option>)}
       </select>
     </Field>
   );
@@ -1034,7 +1088,7 @@ function monthlyAnalysis() {
             </span>
             <span className="flex flex-wrap items-center gap-3 text-sm">
               <span className="text-slate-600">Budget <strong className="text-slate-900">{money(monthlyNestAllocation, currency)}</strong></span>
-              <span className="text-amber-800">Spent <strong>{money(monthlyNestCommitted, currency)}</strong></span>
+              <span className="text-amber-800">Spent <strong>{money(monthlyNestSpent, currency)}</strong></span>
               <span className="rounded-full bg-violet-50 px-3 py-1 text-xs font-semibold text-violet-800 ring-1 ring-inset ring-violet-200">
                 {activeMonthlyCategory === "all" ? `${monthlySpendRows.length} ${monthlySpendRows.length === 1 ? "category" : "categories"}` : activeMonthlyCategory}
               </span>
@@ -1049,8 +1103,8 @@ function monthlyAnalysis() {
             </div>
             <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
               <p className="text-xs font-bold uppercase tracking-wide text-amber-800">{activeSpendPeriod === "quarter" ? "Quarter expenses" : "Monthly expenses"}</p>
-              <p className="mt-2 text-xl font-bold tracking-tight text-amber-950">{money(monthlyNestCommitted, currency)}</p>
-              <p className="mt-1 text-xs text-amber-800">Includes recorded and entries awaiting review</p>
+              <p className="mt-2 text-xl font-bold tracking-tight text-amber-950">{money(monthlyNestSpent, currency)}</p>
+              <p className="mt-1 text-xs text-amber-800">{isAnalysis ? "Spend for the selected source and period" : "Includes recorded entries and entries awaiting review"}</p>
             </div>
             <div className={cx(
               "rounded-xl border p-4",
@@ -1191,6 +1245,30 @@ if (isAnalysis) {
         </Field>
         {analysisNestField(analysisCountry, !canAnalyzeQuarter || !data.nests.length)}
         {spendPeriodField(!canAnalyzeQuarter)}
+        {historicalNestIds.size > 0 && (
+          <Field label="Spending source">
+            <select className={selectClass} value={useWorkbookHistory ? "workbook" : "recorded"} onChange={(event) => {
+              setUseWorkbookHistory(event.target.value === "workbook");
+              setSelectedSpendMonth("quarter");
+              setWorkbookSpendKind("all");
+            }}>
+              <option value="workbook">Workbook history where available</option>
+              <option value="recorded">Recorded transactions</option>
+            </select>
+          </Field>
+        )}
+        {hasWorkbookCosts && (
+          <Field label="Spending type">
+            <select className={selectClass} value={workbookSpendKind} onChange={(event) => {
+              setWorkbookSpendKind(event.target.value);
+              setSelectedSpendMonth("quarter");
+            }}>
+              <option value="all">All spending</option>
+              <option value="stock">Workbook stock purchases</option>
+              <option value="non_stock">Workbook services and activities</option>
+            </select>
+          </Field>
+        )}
       </section>
       {errorMessage ? (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
@@ -1215,6 +1293,15 @@ if (isAnalysis) {
       ) : (
         <FinanceSpendComparisons
             overview={monthlyAnalysis()}
+            historicalBasis={useHistoricalBasis}
+            workbookAnalysis={hasWorkbookCosts && (
+              <WorkbookCostAnalysis
+                costs={workbookCostsForPeriod}
+                categoryName={(cost) => (cost.allocation_id && workbookCategories.get(cost.allocation_id)) || cost.category}
+                formatAmount={(amount) => money(amount, currency)}
+                periodLabel={monthlySpendPeriodLabel}
+              />
+            )}
             entries={monthlyEntries}
             categories={data.allocationBuckets.map((bucket) => ({
               id: String(bucket.allocation_id),
@@ -2041,7 +2128,7 @@ return (
                 <EmptyState>
                   {financeSpendCategoryFilter !== "all"
                     ? "No actual expenses match this category in the selected quarter."
-                    : "No actual expenses have been recorded for this quarter. Imported workbook amounts are plan figures, not recorded spending."}
+                    : "No expense entries have been recorded for this quarter. Applied workbook history is available in Finance."}
                 </EmptyState>
               </div>
             )}

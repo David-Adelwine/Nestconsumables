@@ -46,6 +46,7 @@ type ImportedLine = {
   planned_amount: number | string | null;
   source_sheet: string | null;
   source_row: number | null;
+  historicalPosted: boolean;
 };
 
 type ImportedRequisition = {
@@ -59,6 +60,9 @@ type ImportedRequisition = {
   status: string;
   planned_total: number | string;
   purchase_request_id: string | null;
+  historical_applied_at: string | null;
+  costSummary: { stockPlanned: number; nonStockPlanned: number; nonStockCount: number; missingStockQuantities: number } | null;
+  shipment: { reference: string; status: string; ordered: number; received: number; committedCost: number; receivedCost: number } | null;
   lines: ImportedLine[];
 };
 
@@ -112,6 +116,7 @@ export default function ProcurementPage() {
   const [notice, setNotice] = useState("");
   const [importedDrafts, setImportedDrafts] = useState<Record<string, ImportedDraft>>({});
   const [submittingImport, setSubmittingImport] = useState("");
+  const [confirmedHistoricalImports, setConfirmedHistoricalImports] = useState<Record<string, boolean>>({});
   const [newItem, setNewItem] = useState({
     code: "",
     name: "",
@@ -404,19 +409,49 @@ export default function ProcurementPage() {
       return;
     }
     setSubmittingImport(requisition.import_id);
-    const response = await fetch("/api/procurement/dashboard", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ action: "submit_imported_requisition", nestId, importId: requisition.import_id, lines: drafts.map((line) => ({ planLineId: line.planLineId, itemId: line.itemId, quantity: Number(line.quantity), unitCost: Number(line.unitCost) })) }),
-    });
-    const result = await response.json();
-    setSubmittingImport("");
-    if (!response.ok) {
-      setNotice(result.error ?? "The imported requisition could not be sent to the nest.");
-      return;
+    try {
+      const response = await fetch("/api/procurement/dashboard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: "submit_imported_requisition", nestId, importId: requisition.import_id, lines: drafts.map((line) => ({ planLineId: line.planLineId, itemId: line.itemId, quantity: Number(line.quantity), unitCost: Number(line.unitCost) })) }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? "The imported requisition could not be sent to the nest.");
+      setNotice(`${result.purchase.reference} was sent to ${data?.selectedNest.code} for receipt acknowledgment.`);
+      await load(nestId);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "The imported requisition could not be sent to the nest.");
+    } finally {
+      setSubmittingImport("");
     }
-    setNotice(`${result.purchase.reference} was sent to ${data?.selectedNest.code} for receipt acknowledgment. Stock will update when the nest receives it.`);
-    await load(nestId);
+  }
+
+  async function applyHistoricalWorkbook(requisition: ImportedRequisition) {
+    setSubmittingImport(requisition.import_id);
+    try {
+      const mappings = Object.fromEntries(requisition.lines.filter((line) => !line.historicalPosted)
+        .map((line) => [line.plan_line_id, importedDraft(requisition.import_id, line).itemId]));
+      const response = await fetch("/api/procurement/dashboard", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          action: "apply_historical_workbook",
+          nestId,
+          importId: requisition.import_id,
+          confirmed: confirmedHistoricalImports[requisition.import_id] === true,
+          mappings,
+        }),
+      });
+      const result = await response.json();
+      if (!response.ok) throw new Error(result.error ?? "Historical receipts could not be applied.");
+      setNotice(`Historical spend is available in Finance. Stock receipts posted: ${result.historical.posted}. Stock lines needing review: ${result.historical.needsReview}.`);
+      setConfirmedHistoricalImports((current) => ({ ...current, [requisition.import_id]: false }));
+      await load(nestId);
+    } catch (error) {
+      setNotice(error instanceof Error ? error.message : "Historical receipts could not be applied.");
+    } finally {
+      setSubmittingImport("");
+    }
   }
 
   function changeNest(nextNestId: string) {
@@ -532,33 +567,115 @@ export default function ProcurementPage() {
         <section className="space-y-3">
           <div>
             <p className="text-xs font-bold uppercase tracking-[0.14em] text-violet-800">Quarter workbook imports</p>
-            <h2 className="mt-1 text-lg font-bold text-slate-950">Planned purchases for {data?.selectedNest.code}</h2>
-            <p className="mt-1 text-sm text-slate-600">Open quarter plans can be reviewed and sent to the nest. Closed quarter plans stay available for analysis and cannot create purchases or change stock.</p>
+            <h2 className="mt-1 text-lg font-bold text-slate-950">Workbook orders for {data?.selectedNest.code}</h2>
+            <p className="mt-1 text-sm text-slate-600">Send open-quarter purchases to the nest for receipt. Apply historical spend and receipts to closed or approved workbook imports when they were purchased and received.</p>
           </div>
           {(data?.importedRequisitions ?? []).map((requisition) => {
             const isSent = requisition.status === "sent_to_nest" || Boolean(requisition.purchase_request_id);
             const isReadOnly = requisition.quarterStatus !== "open";
+            const canApplyHistory = ["closed", "approved"].includes(requisition.quarterStatus);
+            const unpostedCount = requisition.lines.filter((line) => !line.historicalPosted).length;
+            const needsHistoricalReview = unpostedCount > 0;
+            const shipment = requisition.shipment;
+            const summary = requisition.costSummary;
+            const requestCurrency = requisition.currency_code || currency;
+            const hasDispatch = !isSent && !isReadOnly && requisition.lines.length > 0;
+            const shipmentStatus = shipment?.status === "partially_received" ? "Partially received"
+              : shipment?.status === "received" ? "Received"
+              : shipment?.status === "ordered" ? "Awaiting Quartermaster receipt"
+              : shipment?.status.replaceAll("_", " ") ?? "Sent to nest";
+            const workbookStatus = isSent ? shipmentStatus
+              : isReadOnly ? (requisition.historical_applied_at ? "Historical spend applied" : "Review historical import")
+              : hasDispatch ? "Awaiting dispatch" : "No stock lines ready";
             const editableTotal = requisition.lines.reduce((sum, line) => {
               const draft = importedDraft(requisition.import_id, line);
               return sum + Number(draft.quantity || 0) * Number(draft.unitCost || 0);
             }, 0);
             return (
-              <details key={requisition.import_id} className="overflow-hidden rounded-2xl border border-violet-200 bg-white shadow-sm">
+              <details key={requisition.import_id} open={hasDispatch || undefined} className="overflow-hidden rounded-2xl border border-violet-200 bg-white shadow-sm">
                 <summary className="flex cursor-pointer list-none flex-wrap items-center gap-3 p-4 sm:p-5">
                   <span className="grid h-10 w-10 place-items-center rounded-xl bg-violet-100 text-lg text-violet-900">▤</span>
                   <span className="min-w-48 flex-1">
                     <span className="block font-bold text-slate-950">{requisition.quarterLabel} · {requisition.source_sheet}</span>
-                    <span className="mt-0.5 block text-xs text-slate-500">{requisition.original_file_name} · {requisition.lines.length} purchase lines</span>
+                    <span className="mt-0.5 block text-xs text-slate-500">{requisition.original_file_name} · {requisition.lines.length} stock lines{summary?.nonStockCount ? ` · ${summary.nonStockCount} non-stock lines` : ""}</span>
                   </span>
-                  <span className="text-sm font-bold text-slate-900">{formatMoney(Number(isSent ? requisition.planned_total : editableTotal), requisition.currency_code || currency)}</span>
-                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${isSent ? "bg-emerald-100 text-emerald-800" : isReadOnly ? "bg-slate-200 text-slate-700" : "bg-amber-100 text-amber-900"}`}>{isSent ? "Sent to nest" : isReadOnly ? `Historical · ${requisition.quarterStatus}` : "Ready for procurement"}</span>
+                  <span className="text-sm font-bold text-slate-900">{formatMoney(Number(requisition.planned_total), requestCurrency)} <span className="font-normal text-slate-500">planned</span></span>
+                  <span className={`rounded-full px-3 py-1 text-xs font-bold ${isSent ? "bg-emerald-100 text-emerald-800" : isReadOnly ? "bg-slate-200 text-slate-700" : "bg-amber-100 text-amber-900"}`}>{workbookStatus}</span>
                   <span className="text-slate-400">⌄</span>
                 </summary>
                 <div className="border-t border-slate-100 p-4 sm:p-5">
+                  {summary && (
+                    <dl className="mb-4 grid gap-3 text-sm sm:grid-cols-2">
+                      <div className="rounded-xl bg-violet-50 p-3"><dt>Planned stock purchases</dt><dd className="mt-1 font-bold">{formatMoney(summary.stockPlanned, requestCurrency)}</dd></div>
+                      <div className="rounded-xl bg-slate-50 p-3"><dt>Planned services and other expenses</dt><dd className="mt-1 font-bold">{formatMoney(summary.nonStockPlanned, requestCurrency)}</dd></div>
+                    </dl>
+                  )}
+                  {!isSent && !isReadOnly && Boolean(summary?.missingStockQuantities) && (
+                    <p className="mb-4 rounded-lg bg-amber-50 p-3 text-sm text-amber-900">
+                      {summary?.missingStockQuantities} stock lines need a source quantity before they can be dispatched.
+                    </p>
+                  )}
                   {isSent ? (
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-900">This requisition has been submitted. The nest Quartermaster will acknowledge the received quantities; confirmed receipt updates nest stock.</div>
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-4 text-sm text-emerald-950">
+                      <p className="font-semibold">{shipment?.reference ?? "Workbook order"} · {shipmentStatus}</p>
+                      {shipment && <dl className="mt-2 grid gap-2 sm:grid-cols-2">
+                        <div><dt>Received cost</dt><dd className="font-bold">{formatMoney(shipment.receivedCost, requestCurrency)}</dd></div>
+                        <div><dt>Outstanding cost</dt><dd className="font-bold">{formatMoney(shipment.committedCost, requestCurrency)}</dd></div>
+                      </dl>}
+                      {shipment && shipment.ordered > shipment.received && ["ordered", "partially_received"].includes(shipment.status) && (
+                        <p className="mt-2">The Quartermaster confirms the remaining items in Shipments waiting receipt.</p>
+                      )}
+                    </div>
                   ) : isReadOnly ? (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">This quarter is {requisition.quarterStatus}. The imported plan is retained for comparison; procurement submission and stock changes are disabled.</div>
+                    <div className="space-y-3 rounded-xl border border-slate-200 bg-slate-50 p-4 text-sm text-slate-700">
+                      <p>{requisition.historical_applied_at ? "Historical spend is available in Finance." : "Apply this workbook if the purchases were already received."}</p>
+                      {requisition.historical_applied_at && requisition.lines.length > 0 && (
+                        <p className="font-medium">{requisition.lines.length - unpostedCount} stock receipts posted · {unpostedCount} lines to review</p>
+                      )}
+                      {canApplyHistory && requisition.lines.map((line) => {
+                        const key = `${requisition.import_id}:${line.plan_line_id}`;
+                        const draft = importedDraft(requisition.import_id, line);
+                        const item = items.find((candidate) => candidate.id === draft.itemId);
+                        const sourceUnit = line.unit_measure?.trim().toLowerCase();
+                        const quantity = Number(line.planned_quantity);
+                        const reviewReason = !Number.isInteger(quantity) || quantity <= 0
+                          ? "A positive whole-number source quantity is required."
+                          : item && sourceUnit && sourceUnit !== item.uom.trim().toLowerCase()
+                            ? `Source unit differs from the catalogue unit (${item.uom}).`
+                            : "";
+                        return (
+                          <div key={line.plan_line_id} className="grid items-end gap-2 sm:grid-cols-2">
+                            <p><strong>{line.description}</strong><br />
+                              {line.source_sheet} row {line.source_row} · {line.planned_quantity ?? "Quantity missing"} {line.unit_measure}
+                              {line.historicalPosted && " · Received"}
+                              {!line.historicalPosted && reviewReason && <span className="block text-amber-800">{reviewReason}</span>}
+                            </p>
+                            {!line.historicalPosted && (
+                              <label className="grid gap-1 text-xs">Stock item
+                                <select className={inputClass} value={draft.itemId} onChange={(event) => setImportedDrafts((current) => ({ ...current, [key]: { ...draft, itemId: event.target.value } }))}>
+                                  <option value="">Select item</option>
+                                  {items.map((item) => <option key={item.id} value={item.id}>{item.name} ({item.team} · {item.uom})</option>)}
+                                </select>
+                              </label>
+                            )}
+                          </div>
+                        );
+                      })}
+                      {canApplyHistory && (!requisition.historical_applied_at || needsHistoricalReview) && (
+                        <>
+                          <label className="flex gap-2">
+                            <input type="checkbox" checked={Boolean(confirmedHistoricalImports[requisition.import_id])}
+                              onChange={(event) => setConfirmedHistoricalImports((current) => ({ ...current, [requisition.import_id]: event.target.checked }))} />
+                            <span>I confirm these historical purchases were received and any unposted quantities are missing from nest stock.</span>
+                          </label>
+                          <button type="button" className="rounded-lg bg-violet-800 px-4 py-2 font-semibold text-white disabled:opacity-50"
+                            disabled={!confirmedHistoricalImports[requisition.import_id] || submittingImport === requisition.import_id}
+                            onClick={() => void applyHistoricalWorkbook(requisition)}>
+                            {submittingImport === requisition.import_id ? "Applying…" : "Apply historical spend and receipts"}
+                          </button>
+                        </>
+                      )}
+                    </div>
                   ) : requisition.lines.length === 0 ? (
                     <p className="rounded-xl bg-slate-50 p-4 text-sm text-slate-600">No purchase lines were found on this workbook tab.</p>
                   ) : (
@@ -567,10 +684,11 @@ export default function ProcurementPage() {
                         {requisition.lines.map((line) => {
                           const key = `${requisition.import_id}:${line.plan_line_id}`;
                           const draft = importedDraft(requisition.import_id, line);
+                          const unit = items.find((candidate) => candidate.id === draft.itemId)?.uom;
                           return <div key={line.plan_line_id} className="grid gap-3 rounded-xl bg-slate-50 p-3 md:grid-cols-[minmax(13rem,1.3fr)_minmax(12rem,1.2fr)_7rem_9rem] md:items-end">
-                            <div><p className="text-sm font-bold text-slate-900">{line.description}</p><p className="mt-1 text-xs text-slate-500">{line.source_sheet} row {line.source_row} · {line.item_code || "No item code"}</p></div>
+                            <div><p className="text-sm font-bold text-slate-900">{line.description}</p><p className="mt-1 text-xs text-slate-500">{line.source_sheet} row {line.source_row} · {line.item_code || "No item code"}{line.unit_measure ? ` · Workbook unit ${line.unit_measure}` : ""}</p></div>
                             <label className="grid gap-1 text-xs font-semibold text-slate-600">Stock item<select className={inputClass} value={draft.itemId} onChange={(event) => setImportedDrafts((current) => ({ ...current, [key]: { ...draft, itemId: event.target.value } }))}><option value="">Select item</option>{items.map((item) => <option key={item.id} value={item.id}>{item.code ? `${item.code} · ` : ""}{item.name} ({item.team})</option>)}</select></label>
-                            <label className="grid gap-1 text-xs font-semibold text-slate-600">Quantity<input className={inputClass} type="number" min="1" step="1" value={draft.quantity} onChange={(event) => setImportedDrafts((current) => ({ ...current, [key]: { ...draft, quantity: event.target.value } }))}/></label>
+                            <label className="grid gap-1 text-xs font-semibold text-slate-600">Quantity{unit ? ` (${unit})` : ""}<input className={inputClass} type="number" min="1" step="1" value={draft.quantity} onChange={(event) => setImportedDrafts((current) => ({ ...current, [key]: { ...draft, quantity: event.target.value } }))}/></label>
                             <label className="grid gap-1 text-xs font-semibold text-slate-600">Unit price<input className={inputClass} type="number" min="0" step="0.01" value={draft.unitCost} onChange={(event) => setImportedDrafts((current) => ({ ...current, [key]: { ...draft, unitCost: event.target.value } }))}/></label>
                           </div>;
                         })}

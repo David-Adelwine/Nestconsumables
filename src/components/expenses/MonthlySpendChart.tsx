@@ -101,7 +101,7 @@ export function MonthlySpendChart({
               <CartesianGrid vertical={false} stroke="#e2e8f0" strokeDasharray="3 3" />
               <XAxis
                 dataKey="value"
-                tickFormatter={(value: string) => shortMonth.format(new Date(value))}
+                tickFormatter={(value: string) => value === "unspecified" ? "Unspecified" : shortMonth.format(new Date(value))}
                 tick={{ fill: "#475569", fontSize: 12 }}
                 tickLine={false}
                 axisLine={false}

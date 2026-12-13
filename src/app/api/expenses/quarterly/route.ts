@@ -1,5 +1,8 @@
 import { NextResponse } from "next/server";
+import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import type { WorkbookCost } from "@/lib/expenses/workbook-costs";
+import { isWorkbookStockLine } from "@/lib/expenses/workbook-normalizer";
 import { canAccessFinanceDashboard, getUserContext, hasRole } from "@/lib/auth/get-user-context";
 
 type AppUser = NonNullable<Awaited<ReturnType<typeof getUserContext>>>;
@@ -396,7 +399,12 @@ export async function GET(request: Request) {
       if (!selectedCycle || !nests.length) return NextResponse.json(scope, { headers });
 
       const nestIds = nests.map((nest) => nest.nest_id);
-      const [entries, allocationBuckets, allocations] = await Promise.all([
+      const admin = createAdminClient();
+      const [workbookReport, entries, allocationBuckets, allocations, plannedCosts] = await Promise.all([
+        admin.rpc("app_workbook_finance", {
+          p_cycle_id: selectedCycle.cycle_id,
+          p_nest_ids: nestIds,
+        }),
         readAnalysisPages((from, to) => supabase
           .from("app_expense_entries")
           .select("expense_id, nest_id, allocation_id, expense_date, created_at, actual_amount, amount, status, summary_group, category, expense_type, gl_code")
@@ -418,8 +426,26 @@ export async function GET(request: Request) {
           .in("nest_id", nestIds)
           .order("allocation_id")
           .range(from, to)),
+        readAnalysisPages(async (from, to) => {
+          const result = await admin
+            .from("app_expense_plan_lines")
+            .select("plan_line_id, nest_id, category, expense_type, gl_code, planned_amount, workbook_expense_date, workbook_stock_candidate, line_type, description")
+            .eq("cycle_id", selectedCycle.cycle_id)
+            .in("nest_id", nestIds)
+            .not("source_import_id", "is", null)
+            .not("planned_amount", "is", null)
+            .order("plan_line_id")
+            .range(from, to);
+          if (result.error && ["42703", "42P01", "PGRST204", "PGRST205"].includes(result.error.code)) {
+            return { data: [], error: null };
+          }
+          return result;
+        }),
       ]);
 
+      if (workbookReport.error && workbookReport.error.code !== "PGRST202") {
+        throw new Error(workbookReport.error.message);
+      }
       const allocationIds = allocationBuckets.map((bucket) => bucket.allocation_id);
       const monthlyAllocations = [];
       // Bound the allocation ID list in each query to keep request URLs short.
@@ -433,7 +459,27 @@ export async function GET(request: Request) {
           .range(from, to));
         monthlyAllocations.push(...rows);
       }
-      return NextResponse.json({ ...scope, entries, allocationBuckets, monthlyAllocations, allocations }, { headers });
+      const allocationIdsByNestAndName = new Map(allocationBuckets.map((bucket) =>
+        [JSON.stringify([String(bucket.nest_id), bucket.allocation_name]), String(bucket.allocation_id)],
+      ));
+      const workbookPlannedCosts: WorkbookCost[] = plannedCosts.map((row) => {
+        const category = row.category || row.expense_type || "Unclassified";
+        const allocationKey = JSON.stringify([String(row.nest_id), `${row.gl_code || "Unmapped GL"} · ${category}`]);
+        const isStock = row.workbook_stock_candidate ?? isWorkbookStockLine(row.line_type ?? "", row.description ?? "");
+        return {
+          nest_id: Number(row.nest_id),
+          allocation_id: allocationIdsByNestAndName.get(allocationKey) ?? null,
+          category,
+          kind: isStock ? "stock" : "non_stock",
+          basis: "planned",
+          expense_date: row.workbook_expense_date,
+          amount: Number(row.planned_amount),
+        };
+      });
+      return NextResponse.json({
+        ...scope, entries, allocationBuckets, monthlyAllocations, allocations,
+        workbookFinance: workbookReport.data, workbookPlannedCosts,
+      }, { headers });
     }
 
     const cycleIds = cycles.map((cycle) => cycle.cycle_id);

@@ -27,7 +27,6 @@ type PreviewRow = {
   itemCode: string;
   team: string | null;
   isPurchase: boolean;
-  isOrderable: boolean;
   warnings: string[];
 };
 type NestPreview = {
@@ -69,6 +68,10 @@ const money = (amount: number, currency: string) => new Intl.NumberFormat(undefi
 const lineKey = (nestId: number, row: number) => `${nestId}:${row}`;
 const monthKey = (nestId: number, key: string) => `${nestId}::${key}`;
 
+function selectedMapping(row: PreviewRow, override?: string) {
+  return override ?? row.itemId ?? (row.isPurchase ? "" : "non_stock");
+}
+
 function monthsFor(nest: NestPreview) {
   const quarter = Number(nest.cycleLabel.match(/Q([1-4])/)?.[1] ?? 1);
   const year = Number(nest.cycleLabel.match(/20\d{2}/)?.[0] ?? new Date().getFullYear());
@@ -82,12 +85,14 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
   const [months, setMonths] = useState<Record<string, number[]>>({});
   const [acknowledge, setAcknowledge] = useState(false);
   const [monthlySplitConfirmed, setMonthlySplitConfirmed] = useState(false);
+  const [applyHistorical, setApplyHistorical] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
   const [error, setError] = useState("");
   const [quarterSetup, setQuarterSetup] = useState<QuarterSetup | null>(null);
+  const [existingHistorical, setExistingHistorical] = useState<{ period: string; nestCount: number } | null>(null);
 
-  async function request(mode: "preview" | "import") {
+  async function request(mode: "preview" | "import" | "historical") {
     if (!file) {
       setError("Choose the consolidated Excel workbook first.");
       return;
@@ -96,6 +101,7 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
     setError("");
     setMessage("");
     setQuarterSetup(null);
+    if (mode !== "historical") setExistingHistorical(null);
     try {
       const body = new FormData();
       body.set("mode", mode);
@@ -104,9 +110,15 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       body.set("monthOverrides", JSON.stringify(months));
       body.set("acknowledgeReconciliation", String(acknowledge));
       body.set("monthlySplitConfirmed", String(monthlySplitConfirmed));
+      body.set("applyHistorical", String(applyHistorical));
       const response = await fetch("/api/expenses/workbook-import", { method: "POST", body, cache: "no-store" });
       const result = await response.json();
       if (!response.ok) {
+        if (mode === "preview" && result.existingHistorical) {
+          setExistingHistorical(result.existingHistorical);
+          setApplyHistorical(false);
+          return;
+        }
         if (mode === "preview" && response.status === 409 && result.period) {
           const missingCycles = Array.isArray(result.missingCycles) ? result.missingCycles.map(String) : [];
           const openCycleIds = result.openPastQuarterCycleIds && typeof result.openPastQuarterCycleIds === "object"
@@ -122,16 +134,25 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
         }
         throw new Error(result.error ?? "Workbook processing failed.");
       }
-      if (mode === "preview") {
+      if (mode === "historical") {
+        setMessage(`Historical spend applied for ${result.existingHistorical.nestCount} nests. Stock receipts posted: ${result.historical.posted}. Stock lines needing review: ${result.historical.needsReview}.`);
+        setExistingHistorical(null);
+        setApplyHistorical(false);
+        onImported();
+      } else if (mode === "preview") {
         const next = result as Preview;
         setPreview(next);
         setMapping({});
         setMonths(Object.fromEntries(next.nests.flatMap((nest) => nest.allocations.map((allocation) => [monthKey(nest.nestId, allocation.key), allocation.monthlyAmounts]))));
         setAcknowledge(false);
         setMonthlySplitConfirmed(false);
+        setApplyHistorical(false);
         setMessage(`Preview ready: ${next.nestCount} nests and ${next.totalLines} detail rows were recognized.`);
       } else {
-        setMessage(`Imported ${result.lineCount} detail rows for ${result.nestCount} nests. Procurement purchase lines remain out of stock until each nest confirms receipt.`);
+        const historicalResult = result.historical
+          ? ` Historical receipts posted: ${result.historical.posted}. Stock lines needing review: ${result.historical.needsReview}.`
+          : "";
+        setMessage(`Imported ${result.lineCount} detail rows for ${result.nestCount} nests.${historicalResult} Open-quarter stock updates when the nest confirms receipt.`);
         setPreview(null);
         setFile(null);
         setMapping({});
@@ -214,9 +235,9 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
   }
 
   const hasExceptions = Boolean(preview && (preview.source.periodWarnings.length > 0 || preview.nests.some((nest) => nest.reconciliation.some((row) => row.status !== "matched") || nest.rows.some((row) => !row.glCode || !row.spendType || row.amount === null))));
-  const missingMappingCount = preview?.nests.reduce((total, nest) => total + (nest.cycleStatus === "open" ? nest.rows.filter((row) => row.isOrderable && !mapping[lineKey(nest.nestId, row.sourceRow)] && !row.itemId).length : 0), 0) ?? 0;
+  const missingMappingCount = preview?.nests.reduce((total, nest) => total + (nest.cycleStatus === "open" ? nest.rows.filter((row) => Number(row.quantity) > 0 && selectedMapping(row, mapping[lineKey(nest.nestId, row.sourceRow)]) === "").length : 0), 0) ?? 0;
   const hasMissingMappings = missingMappingCount > 0;
-  const allHistoricalQuarters = Boolean(preview?.nests.length && preview.nests.every((nest) => nest.cycleStatus !== "open"));
+  const hasHistoricalQuarters = preview?.nests.some((nest) => nest.cycleStatus !== "open");
   const monthlyTotalsValid = Boolean(preview?.nests.every((nest) => nest.allocations.every((allocation) => {
     const values = months[monthKey(nest.nestId, allocation.key)] ?? allocation.monthlyAmounts;
     return values.length === 3 && values.every((value) => Number.isFinite(Number(value)) && Number(value) >= 0) && Math.abs(values.reduce((sum, value) => sum + Number(value), 0) - allocation.quarterlyAmount) < 0.011;
@@ -231,10 +252,23 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
       </div>
       <div className="grid gap-3 md:grid-cols-[minmax(16rem,1fr)_auto] md:items-end">
         <label className="grid gap-1 text-xs font-semibold text-slate-700">Consolidated Excel workbook (.xlsx)
-          <input className={inputClass} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { setFile(event.target.files?.[0] ?? null); setPreview(null); setMapping({}); setMonths({}); setQuarterSetup(null); }} />
+          <input className={inputClass} type="file" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" onChange={(event) => { setFile(event.target.files?.[0] ?? null); setPreview(null); setMapping({}); setMonths({}); setQuarterSetup(null); setExistingHistorical(null); setApplyHistorical(false); }} />
         </label>
         <button type="button" disabled={busy || !file} onClick={() => void request("preview")} className="rounded-lg bg-violet-800 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Processing…" : "Validate all nest tabs"}</button>
       </div>
+      {existingHistorical && (
+        <div className="mt-3 space-y-3 rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-slate-800">
+          <p>The {existingHistorical.period} workbook is already imported. Apply its saved costs and receipts for {existingHistorical.nestCount} eligible nests.</p>
+          <label className="flex gap-2">
+            <input type="checkbox" checked={applyHistorical} onChange={(event) => setApplyHistorical(event.target.checked)} />
+            <span>I confirm the historical purchases were received and the unposted quantities are missing from nest stock.</span>
+          </label>
+          <button type="button" disabled={!applyHistorical || busy} onClick={() => void request("historical")}
+            className="rounded-lg bg-violet-800 px-4 py-2 font-semibold text-white disabled:opacity-50">
+            {busy ? "Applying…" : "Apply saved workbook as purchased and received"}
+          </button>
+        </div>
+      )}
       <p className="mt-2 text-xs text-slate-500">Create the matching quarterly expense workspaces first. The workbook attaches each nest to its country’s quarter for the period shown above. Open quarters feed allocations into Activities &amp; Expenses; closed or approved quarters are historical-only. The uploader needs Procurement or Business Ops access in every represented country.</p>
       {error && <p role="alert" className="mt-4 rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">{error}</p>}
       {quarterSetup && <div className="mt-4 rounded-xl border border-violet-200 bg-violet-50 p-4 text-sm text-violet-950"><p className="font-bold">Prepare quarterly expense workspaces for {quarterSetup.period}</p><p className="mt-1">{quarterSetup.missingCycles.length ? `Create missing country quarters: ${quarterSetup.missingCycles.join(", ")}.` : `Close the ended quarters in ${Object.keys(quarterSetup.openCycleIds).join(", ")} for historical-only use.`} {quarterSetup.isPastQuarter && "Ended quarters will be closed so no new activities or purchases can be recorded."}</p><button type="button" disabled={busy} onClick={() => void prepareQuarterWorkspaces()} className="mt-3 rounded-lg bg-violet-800 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Preparing quarters…" : "Prepare quarters and continue"}</button></div>}
@@ -244,8 +278,11 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
         {preview.source.periodWarnings.length > 0 && <div role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-950"><p className="font-bold">Nest tab quarter labels differ from the consolidated quarter.</p><p className="mt-1">The app will use {preview.source.period} from {preview.source.periodSource} for every nest. Review the affected tabs below and acknowledge this exception before importing.</p><ul className="mt-2 list-disc space-y-1 pl-5">{preview.source.periodWarnings.map((warning) => <li key={warning}>{warning}</li>)}</ul></div>}
         {preview.nests.map((nest) => {
           const isHistorical = nest.cycleStatus !== "open";
-          const mappingCount = isHistorical ? 0 : nest.rows.filter((row) => row.isOrderable && !(mapping[lineKey(nest.nestId, row.sourceRow)] || row.itemId)).length;
-          const historicalUnmappedCount = isHistorical ? nest.rows.filter((row) => row.isOrderable && !(mapping[lineKey(nest.nestId, row.sourceRow)] || row.itemId)).length : 0;
+          const unmappedCount = nest.rows.filter((row) =>
+            Number(row.quantity) > 0 && selectedMapping(row, mapping[lineKey(nest.nestId, row.sourceRow)]) === "",
+          ).length;
+          const mappingCount = isHistorical ? 0 : unmappedCount;
+          const historicalUnmappedCount = isHistorical ? unmappedCount : 0;
           const nestTotal = nest.rows.reduce((sum, row) => sum + Number(row.amount ?? 0), 0);
           const labels = monthsFor(nest);
           return <details key={nest.nestId} className="overflow-hidden rounded-xl border border-slate-200 bg-white" open={preview.nests.length <= 3}>
@@ -254,7 +291,47 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
               {nest.warnings.length > 0 && <ul className="list-disc space-y-1 rounded-lg border border-amber-200 bg-amber-50 p-3 pl-7 text-xs text-amber-950">{nest.warnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>}
               <div>
                 <h3 className="mb-2 text-sm font-bold text-slate-900">Source detail rows and item mapping</h3>
-                <div className="max-h-[24rem] overflow-auto rounded-lg border border-slate-200"><table className="min-w-[900px] w-full text-left text-xs"><thead className="sticky top-0 bg-slate-100 text-slate-700"><tr>{["Source tab/row", "Spend type / GL / department", "Description", "Quantity", "Amount", "Stock item"].map((label) => <th className="px-3 py-2" key={label}>{label}</th>)}</tr></thead><tbody>{nest.rows.map((row) => { const key = lineKey(nest.nestId, row.sourceRow); return <tr className="border-t border-slate-100" key={`${row.sourceSheet}-${row.sourceRow}`}><td className="px-3 py-2">{row.sourceSheet} · {row.sourceRow}</td><td className="px-3 py-2">{row.spendType}<br/><span className="text-slate-500">{row.glCode || "Missing GL"} · {row.lineType} · {row.department || "No department"}</span></td><td className="max-w-72 px-3 py-2">{row.description}{row.warnings.map((warning) => <span className="block text-amber-800" key={warning}>{warning}</span>)}</td><td className="px-3 py-2">{row.quantity ?? "—"} {row.unit}</td><td className="px-3 py-2">{row.amount === null ? "—" : money(row.amount, nest.currencyCode)}</td><td className="px-3 py-2">{row.isOrderable ? <select className="min-w-64 rounded border border-slate-300 p-2" value={mapping[key] ?? row.itemId ?? ""} onChange={(event) => setMapping((current) => ({ ...current, [key]: event.target.value }))}><option value="">Select active catalog item</option>{nest.items.map((item) => <option key={item.item_id} value={item.item_id}>{item.item_code ? `${item.item_code} · ` : ""}{item.product_name} ({item.team})</option>)}</select> : <span className="text-slate-500">{row.isPurchase ? "Zero quantity · not queued" : "Not a stock purchase"}</span>}</td></tr>; })}</tbody></table></div>
+                <div className="max-h-[24rem] overflow-auto rounded-lg border border-slate-200">
+                  <table className="min-w-[900px] w-full text-left text-xs">
+                    <thead className="sticky top-0 bg-slate-100 text-slate-700">
+                      <tr>{["Source tab/row", "Spend type / GL / department", "Description", "Quantity", "Amount", "Stock item or expense"].map((label) => (
+                        <th className="px-3 py-2" key={label}>{label}</th>
+                      ))}</tr>
+                    </thead>
+                    <tbody>{nest.rows.map((row) => {
+                      const key = lineKey(nest.nestId, row.sourceRow);
+                      return (
+                        <tr className="border-t border-slate-100" key={key}>
+                          <td className="px-3 py-2">{row.sourceSheet} · {row.sourceRow}</td>
+                          <td className="px-3 py-2">
+                            {row.spendType}<br />
+                            <span className="text-slate-500">{row.glCode || "Missing GL"} · {row.lineType} · {row.department || "No department"}</span>
+                          </td>
+                          <td className="max-w-72 px-3 py-2">
+                            {row.description}
+                            {row.warnings.map((warning) => <span className="block text-amber-800" key={warning}>{warning}</span>)}
+                          </td>
+                          <td className="px-3 py-2">{row.quantity ?? "—"} {row.unit}</td>
+                          <td className="px-3 py-2">{row.amount === null ? "—" : money(row.amount, nest.currencyCode)}</td>
+                          <td className="px-3 py-2">
+                            <select className="min-w-64 rounded border border-slate-300 p-2"
+                              aria-label={`Stock item or expense for ${row.description}, row ${row.sourceRow}`}
+                              value={selectedMapping(row, mapping[key])}
+                              onChange={(event) => setMapping((current) => ({ ...current, [key]: event.target.value }))}>
+                              <option value="">Stock item · needs mapping</option>
+                              <option value="non_stock">Service, activity or other non-stock cost</option>
+                              {nest.items.map((item) => (
+                                <option key={item.item_id} value={item.item_id}>
+                                  {item.item_code ? `${item.item_code} · ` : ""}{item.product_name} ({item.team})
+                                </option>
+                              ))}
+                            </select>
+                          </td>
+                        </tr>
+                      );
+                    })}</tbody>
+                  </table>
+                </div>
               </div>
               <div>
                 <h3 className="mb-1 text-sm font-bold text-slate-900">Monthly allocations · {nest.currencyCode}</h3>
@@ -268,9 +345,15 @@ export function QuarterlyWorkbookImport({ onImported }: { onImported: () => void
         {hasExceptions && <label className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={acknowledge} onChange={(event) => setAcknowledge(event.target.checked)} /><span>I reviewed the quarter-label, source-row and reconciliation exceptions across these nests and want them recorded with the import.</span></label>}
         <label className="flex gap-2 rounded-lg border border-violet-200 bg-violet-50 p-3 text-sm text-slate-800"><input type="checkbox" checked={monthlySplitConfirmed} onChange={(event) => setMonthlySplitConfirmed(event.target.checked)} /><span>I reviewed the monthly allocation values for all nests. The workbook has quarter totals only; monthly values must match the approved plan.</span></label>
         {hasMissingMappings && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">Map the {missingMappingCount} remaining positive-quantity purchase line(s) to active catalog items. Open each nest card and choose an item in the Stock item column.</p>}
-        {allHistoricalQuarters && <p role="status" className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-sm text-slate-700">This is a closed or approved historical quarter. Unmapped purchase lines will be kept for analysis only; they cannot be submitted to Procurement or added to stock.</p>}
+        {hasHistoricalQuarters && (
+          <label className="flex gap-2 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-slate-800">
+            <input type="checkbox" checked={applyHistorical} onChange={(event) => setApplyHistorical(event.target.checked)} />
+            <span><strong>Import closed and approved quarters as purchased and received.</strong>{" "}
+              This reports the workbook as historical spend and adds eligible quantities to current nest stock. Select it when these receipts are missing from stock. Unmapped items and invalid quantities need review.</span>
+          </label>
+        )}
         {!monthlyTotalsValid && <p role="status" className="rounded-lg border border-rose-200 bg-rose-50 p-3 text-sm text-rose-800">One or more monthly category splits do not add up to the quarter allocation shown. Correct the red sums before importing.</p>}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4"><p className="text-xs text-slate-600">This creates nest-specific quarter plans from one workbook. Purchase lines reach stock only after the nest acknowledges receipt.</p><button type="button" disabled={busy || !canSubmitImport} onClick={() => void request("import")} className="rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Importing all nests…" : `Import for ${preview.nestCount} nests`}</button></div>
+        <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4"><p className="text-xs text-slate-600">This creates nest-specific quarter plans from one workbook. For open quarters, stock updates after the nest acknowledges receipt.</p><button type="button" disabled={busy || !canSubmitImport} onClick={() => void request("import")} className="rounded-lg bg-emerald-700 px-4 py-2.5 text-sm font-bold text-white disabled:cursor-not-allowed disabled:opacity-50">{busy ? "Importing all nests…" : `Import for ${preview.nestCount} nests`}</button></div>
       </div>}
     </section>
   );

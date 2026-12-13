@@ -6,8 +6,10 @@ import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
 import {
   normalizeWorkbookText,
   parseNestDetailRows,
+  parseWorkbookDescription,
   resolveWorkbookPeriod,
   readSummaryTotals,
+  workbookExpenseDate,
 } from "@/lib/expenses/workbook-normalizer";
 import { parseXlsxWorkbook, workbookSha256, type XlsxSheet } from "@/lib/expenses/xlsx-reader";
 
@@ -66,6 +68,7 @@ type ImportRow = {
   team: string | null;
   itemUnit: string | null;
   itemUnitCost: number | null;
+  expenseDate: string | null;
   isPurchase: boolean;
   isOrderable: boolean;
   warnings: string[];
@@ -93,6 +96,8 @@ type ImportedPlanRow = {
   source_row: number;
   source_line_key: string;
   source_import_id: string;
+  workbook_stock_candidate: boolean;
+  workbook_expense_date: string | null;
   created_by: string;
   updated_by: string;
 };
@@ -245,24 +250,32 @@ function buildNestPreview(
   monthOverrides: Record<string, number[]>,
 ): NestPreview {
   const sourceRows = parseNestDetailRows(sheet);
-  const itemByName = new Map<string, WorkbookCatalogItem>();
+  const itemsByName = new Map<string, WorkbookCatalogItem[]>();
   for (const item of items) {
-    if (item.product_name) itemByName.set(normalizeWorkbookText(item.product_name), item);
-    if (item.item_code) itemByName.set(normalizeWorkbookText(item.item_code), item);
+    for (const key of new Set([item.product_name, item.item_code].filter(Boolean).map(normalizeWorkbookText))) {
+      itemsByName.set(key, [...(itemsByName.get(key) ?? []), item]);
+    }
   }
+  const itemsById = new Map(items.map((item) => [item.item_id, item]));
 
   const rows = sourceRows.map((line): ImportRow => {
     const mappedId = lineMappings[lineMappingKey(nest.nest_id, line.sourceRow)];
-    const exactMatch = line.itemCode
-      ? itemByName.get(normalizeWorkbookText(line.itemCode))
-      : itemByName.get(normalizeWorkbookText(line.description));
-    const item = items.find((candidate) => candidate.item_id === mappedId) ?? exactMatch ?? null;
+    const describedItem = parseWorkbookDescription(line.description, currency);
+    const quantity = line.quantity ?? describedItem?.quantity ?? null;
+    const unit = line.unit || describedItem?.unit || "";
+    const sourceUnitCost = line.unitCost ?? describedItem?.unitCost ?? null;
+    const isPurchase = mappedId !== "non_stock" && (line.isPurchase || mappedId !== undefined);
+    const matches = itemsByName.get(normalizeWorkbookText(line.itemCode || describedItem?.itemName || line.description)) ?? [];
+    const exactMatch = matches.length === 1 ? matches[0] : null;
+    const item = isPurchase ? (mappedId ? itemsById.get(mappedId) ?? null : exactMatch) : null;
     const inferredAmount = line.amount ?? (
-      line.quantity !== null && line.unitCost !== null
-        ? rounded(line.quantity * line.unitCost)
+      quantity !== null && sourceUnitCost !== null
+        ? rounded(quantity * sourceUnitCost)
         : null
     );
-    const isOrderable = line.isPurchase && Number(line.quantity ?? 0) > 0;
+    const isOrderable = isPurchase && Number(quantity) > 0;
+    const quantityIsReceivable = Number.isInteger(quantity) && Number(quantity) > 0;
+    const expenseDate = workbookExpenseDate(line.expenseDate, Number(cycle.fiscal_year), Number(cycle.quarter));
     return {
       sourceRow: line.sourceRow,
       sourceSheet: sheet.name,
@@ -271,9 +284,9 @@ function buildNestPreview(
       glCode: line.glCode,
       lineType: line.lineType,
       description: line.description,
-      unit: line.unit,
-      quantity: line.quantity,
-      unitCost: line.unitCost,
+      unit,
+      quantity,
+      unitCost: sourceUnitCost ?? (inferredAmount !== null && Number(quantity) > 0 ? inferredAmount / Number(quantity) : null),
       amount: inferredAmount,
       vendorName: line.vendorName,
       itemCode: line.itemCode || item?.item_code || "",
@@ -282,10 +295,13 @@ function buildNestPreview(
       team: item?.team ?? null,
       itemUnit: item?.unit ?? null,
       itemUnitCost: item?.unit_cost == null ? null : Number(item.unit_cost),
-      isPurchase: line.isPurchase,
+      isPurchase,
+      expenseDate,
       isOrderable,
       warnings: [
-        ...(line.isPurchase && !isOrderable ? ["Quantity is zero; this source row will not be sent as a purchase line."] : []),
+        ...(isPurchase && !quantityIsReceivable ? ["Review the source quantity. Stock receipts require a positive whole number."] : []),
+        ...(line.expenseDate && !expenseDate ? ["Source date could not be placed in this quarter. Spend will appear under Month unspecified."] : []),
+        ...(isPurchase && item && unit && normalizeWorkbookText(unit) !== normalizeWorkbookText(item.unit) ? ["Verify the source and catalogue units before receiving stock."] : []),
         ...(isOrderable && !item && cycle.status === "open" ? ["Map this purchase line to an active stock item before importing this open quarter."] : []),
         ...(isOrderable && !item && cycle.status !== "open" ? ["This unmapped purchase line is retained for historical analysis and cannot be sent to the nest."] : []),
         ...(inferredAmount === null ? ["No planned amount or usable unit cost was found."] : []),
@@ -382,13 +398,54 @@ export async function POST(request: Request) {
     const form = await request.formData();
     const mode = String(form.get("mode") ?? "preview");
     const upload = form.get("workbook");
-    if (mode !== "preview" && mode !== "import") return jsonError("Choose preview or import mode.");
+    if (!["preview", "import", "historical"].includes(mode)) return jsonError("Choose a workbook action.");
     if (!(upload instanceof File)) return jsonError("Choose the consolidated Excel .xlsx workbook.");
     if (!upload.name.toLowerCase().endsWith(".xlsx")) return jsonError("Upload an Excel .xlsx workbook. Download the consolidated Google Sheet as Microsoft Excel first.");
     if (upload.size === 0 || upload.size > 4 * 1024 * 1024) return jsonError("The workbook must be between 1 byte and 4 MB.");
 
     const admin = createAdminClient();
     const bytes = new Uint8Array(await upload.arrayBuffer());
+    const fileHash = workbookSha256(bytes);
+    const { data: priorBatch, error: priorBatchError } = await admin
+      .from("app_expense_workbook_batches")
+      .select("batch_id, source_period, status, nest_count, line_count, imported_at")
+      .eq("file_sha256", fileHash)
+      .maybeSingle();
+    if (priorBatchError) throw new Error(priorBatchError.message);
+    if (priorBatch) {
+      const { data: savedImports, error: savedError } = await admin.from("app_expense_workbook_imports")
+        .select("import_id, country, status, purchase_request_id, app_expense_cycles!inner(status)")
+        .eq("batch_id", priorBatch.batch_id);
+      if (savedError) throw new Error(savedError.message);
+      const imports = (savedImports ?? []) as unknown as Array<{
+        import_id: string;
+        country: string;
+        status: string;
+        purchase_request_id: string | null;
+        app_expense_cycles: { status: string };
+      }>;
+      if (!imports.length || imports.some((row) => !canManageCountry(user, row.country))) {
+        return jsonError("You need access to all countries in the saved workbook.", 403);
+      }
+      const eligible = imports.filter((row) => ["closed", "approved"].includes(row.app_expense_cycles.status)
+        && row.status === "imported" && !row.purchase_request_id);
+      if (mode === "historical") {
+        if (form.get("applyHistorical") !== "true" || !eligible.length) {
+          return jsonError("Confirm the closed or approved workbook receipts before applying history.", 422);
+        }
+        const { data: historical, error } = await admin.rpc("app_apply_historical_workbook", {
+          p_import_ids: eligible.map((row) => row.import_id),
+          p_user_id: user.userId,
+        });
+        if (error) return jsonError(error.message, 409);
+        return NextResponse.json({ historical, existingHistorical: { period: priorBatch.source_period, nestCount: eligible.length } });
+      }
+      return jsonError(`This workbook is already imported for ${priorBatch.source_period}.`, 409, {
+        alreadyImported: true,
+        existingHistorical: eligible.length ? { period: priorBatch.source_period, nestCount: eligible.length } : null,
+      });
+    }
+    if (mode === "historical") return jsonError("The original imported workbook could not be matched.", 404);
     const sheets = parseXlsxWorkbook(bytes);
     const { data: nestsData, error: nestsError } = await admin
       .from("company_nests")
@@ -469,21 +526,6 @@ export async function POST(request: Request) {
     if (!periodMatch) return jsonError("The workbook period could not be normalized.", 422);
     const fiscalYear = Number(periodMatch[1]);
     const quarter = Number(periodMatch[2]);
-    const fileHash = workbookSha256(bytes);
-    const { data: priorBatch, error: priorBatchError } = await admin
-      .from("app_expense_workbook_batches")
-      .select("batch_id, source_period, status, nest_count, line_count, imported_at")
-      .eq("file_sha256", fileHash)
-      .maybeSingle();
-    if (priorBatchError) throw new Error(priorBatchError.message);
-    if (priorBatch) {
-      return NextResponse.json({
-        alreadyImported: true,
-        error: `This consolidated workbook was already imported for ${priorBatch.source_period}. No duplicate rows were added.`,
-        imported: priorBatch,
-      }, { status: 409 });
-    }
-
     const countries = [...new Set(matched.map(({ nest }) => countryCode(nest.country)))];
     const unauthorizedCountries = countries.filter((country) => !canManageCountry(user, country));
     if (unauthorizedCountries.length) {
@@ -598,6 +640,8 @@ export async function POST(request: Request) {
     if (nestPreviews.some((nest) => nest.cycleStatus === "open" && nest.missingMappings.length)) {
       return jsonError("Map every positive-quantity purchase line to an active catalog item before importing.", 422);
     }
+    const applyHistorical = form.get("applyHistorical") === "true";
+    const historicalImportIds: string[] = [];
     const acknowledge = form.get("acknowledgeReconciliation") === "true";
     const hasExceptions = periodWarnings.length > 0 || nestPreviews.some((nest) =>
       nest.reconciliation.some((row) => row.status !== "matched") ||
@@ -662,6 +706,7 @@ export async function POST(request: Request) {
           uploaded_by: user.userId,
         });
         if (childImportError) throw new Error(childImportError.message);
+        if (applyHistorical && ["closed", "approved"].includes(nestPreview.cycleStatus)) historicalImportIds.push(importId);
         affectedNests.push({ cycleId: nestPreview.cycleId, nestId: nestPreview.nestId });
 
         const bucketPayload = nestPreview.allocations.map((allocation) => ({
@@ -716,6 +761,8 @@ export async function POST(request: Request) {
             source_row: row.sourceRow,
             source_line_key: `workbook:${nestPreview.nestId}:${sourceTabKey(row.sourceSheet)}:${row.sourceRow}`,
             source_import_id: importId,
+            workbook_stock_candidate: row.isPurchase,
+            workbook_expense_date: row.expenseDate,
             created_by: user.userId,
             updated_by: user.userId,
           };
@@ -786,7 +833,16 @@ export async function POST(request: Request) {
           await refreshReadOnlyAllocationTotal(admin, target.cycleId, target.nestId);
         }
       }
-      return NextResponse.json({ imported: true, batchId: importBatchId, nestCount: nestPreviews.length, lineCount: totalLines, plannedTotalsByCurrency, sourcePeriod: period, periodWarnings, countryQuarterStatuses: Object.fromEntries(countries.map((country) => [country, cycleByCountry.get(country)?.status ?? "unknown"])) }, { status: 201 });
+      let historical = null;
+      if (historicalImportIds.length) {
+        const { data, error } = await admin.rpc("app_apply_historical_workbook", {
+          p_import_ids: historicalImportIds,
+          p_user_id: user.userId,
+        });
+        if (error) throw new Error(error.message);
+        historical = data;
+      }
+      return NextResponse.json({ historical, imported: true, batchId: importBatchId, nestCount: nestPreviews.length, lineCount: totalLines, plannedTotalsByCurrency, sourcePeriod: period, periodWarnings, countryQuarterStatuses: Object.fromEntries(countries.map((country) => [country, cycleByCountry.get(country)?.status ?? "unknown"])) }, { status: 201 });
     } catch (error) {
       for (let offset = 0; offset < insertedPlanLineIds.length; offset += 500) {
         await admin.from("app_expense_plan_lines").delete().in("plan_line_id", insertedPlanLineIds.slice(offset, offset + 500));

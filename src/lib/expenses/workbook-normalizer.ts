@@ -14,6 +14,7 @@ export type WorkbookDetail = {
   vendorName: string;
   itemCode: string;
   isPurchase: boolean;
+  expenseDate: string;
 };
 
 export function normalizeWorkbookText(value: unknown) {
@@ -160,6 +161,7 @@ function findHeaderIndexes(cells: string[]) {
   const amount = find("total cost", "planned amount", "amount");
   const vendor = find("vendor name", "selected vendor", "vendor");
   const unitCost = find("unit cost", "planned unit cost");
+  const expenseDate = find("expense date", "purchase date", "date", "month", "expense month");
   const itemCode = find("item code", "item number", "sku", "item id");
 
   if (
@@ -167,7 +169,7 @@ function findHeaderIndexes(cells: string[]) {
     description < 0 || unit < 0 || quantity < 0 || amount < 0
   ) return null;
 
-  return { department, glCode, spendType, lineType, description, unit, quantity, amount, vendor, unitCost, itemCode };
+  return { department, glCode, spendType, lineType, description, unit, quantity, amount, vendor, unitCost, itemCode, expenseDate };
 }
 
 function rowValue(row: XlsxRow, index: number) {
@@ -206,11 +208,53 @@ export function parseNestDetailRows(sheet: XlsxSheet): WorkbookDetail[] {
       amount,
       vendorName: rowValue(row, header.vendor),
       itemCode: rowValue(row, header.itemCode),
-      isPurchase: /^(purchase|purchase order|buy|procurement)$/i.test(lineType),
+      isPurchase: isWorkbookStockLine(lineType, description),
+      expenseDate: rowValue(row, header.expenseDate),
     });
   }
 
   return parsed;
+}
+
+export function isWorkbookStockLine(lineType: string, description: string) {
+  const personnel = /^(drivers?|cleaners?)(?:$|[\s:–-]+(?:services?|allowances?|wages?|salar(?:y|ies)|fees?|per diem|stipends?|payments?|hire|pay|overtime|monthly|weekly)\b)/i;
+  const activities = /^(?:cleaning\s+(?:services?|staff)\b|happy[\s-]+hours?\b)/i;
+  return /^(purchase|purchase order|buy|procurement|stock item|goods)$/i.test(lineType.trim())
+    && !personnel.test(description.trim()) && !activities.test(description.trim());
+}
+
+export function parseWorkbookDescription(description: string, currency: string) {
+  const match = description.match(/^(\d+)\s+(\S+)\s+(?:of\s+)?(.+?)\s+(?:at\s+|@\s*)([A-Z]{3})\s+([\d,]+(?:\.\d{1,2})?)\s+(?:each|per\s+\S+)\s*\.?$/i);
+  if (!match || match[4].toUpperCase() !== currency) return null;
+  const quantity = Number(match[1]);
+  const unitCost = parseWorkbookAmount(match[5]);
+  if (!Number.isSafeInteger(quantity) || quantity <= 0 || unitCost === null) return null;
+  return { quantity, unit: match[2], itemName: match[3], unitCost };
+}
+
+export function workbookExpenseDate(raw: string, fiscalYear: number, quarter: number): string | null {
+  if (!raw) return null;
+  raw = raw.replace(/T00:00:00(?:\.0+)?(?:Z)?$/, "");
+  const yearMonth = raw.match(/^(\d{4})-(\d{2})(?:-(\d{2}))?$/);
+  const namedMonth = raw.match(/^([A-Za-z]+)(?:\s+(\d{4}))?$/);
+  const monthNames = ["january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november", "december"];
+  let date: Date;
+  if (yearMonth) {
+    date = new Date(Date.UTC(Number(yearMonth[1]), Number(yearMonth[2]) - 1, Number(yearMonth[3] ?? 1)));
+    if (date.toISOString().slice(0, raw.length) !== raw) return null;
+  } else if (namedMonth) {
+    const label = namedMonth[1].toLowerCase();
+    const month = monthNames.findIndex((value) => value === label || value.slice(0, 3) === label);
+    if (month < 0) return null;
+    date = new Date(Date.UTC(Number(namedMonth[2] ?? fiscalYear), month, 1));
+  } else if (/^\d{5}(?:\.\d+)?$/.test(raw)) {
+    date = new Date(Date.UTC(1899, 11, 30) + Math.floor(Number(raw)) * 86_400_000);
+  } else {
+    return null;
+  }
+  return date.getUTCFullYear() === fiscalYear && Math.floor(date.getUTCMonth() / 3) + 1 === quarter
+    ? date.toISOString().slice(0, 10)
+    : null;
 }
 
 export function findNestSheet(sheets: XlsxSheet[], nestCode: string) {
