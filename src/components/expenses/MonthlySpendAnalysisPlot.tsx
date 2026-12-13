@@ -33,6 +33,18 @@ export type MonthlySpendChartProps = {
 };
 
 export type AnalysisKind = "candlestick" | "ohlc" | "waterfall" | "pie" | "donut" | "scatter";
+export type SpendChartKind = "bar" | "line" | "area" | AnalysisKind;
+export const spendChartTypes: ReadonlyArray<{ value: SpendChartKind; label: string }> = [
+  { value: "bar", label: "Bar chart" },
+  { value: "line", label: "Line chart" },
+  { value: "area", label: "Area chart" },
+  { value: "candlestick", label: "Candlestick chart" },
+  { value: "ohlc", label: "OHLC chart" },
+  { value: "waterfall", label: "Waterfall chart" },
+  { value: "pie", label: "Pie chart" },
+  { value: "donut", label: "Donut chart" },
+  { value: "scatter", label: "Scatter plot" },
+];
 
 const monthName = new Intl.DateTimeFormat(undefined, { month: "short", timeZone: "UTC" });
 const compact = new Intl.NumberFormat(undefined, { notation: "compact", maximumFractionDigits: 1 });
@@ -47,9 +59,18 @@ const descriptions: Record<AnalysisKind, string> = {
   scatter: "Each point is a month with both figures. Points above the diagonal had expenses greater than allocation.",
 };
 
+const nestDescriptions: Record<AnalysisKind, string> = {
+  candlestick: "Each candle shows a nest’s opening allocation, its highest and lowest daily balances, and its closing balance for the selected period.",
+  ohlc: "Each nest’s left tick marks its opening allocation and the right tick marks its closing balance. The vertical line shows the highest and lowest daily balances.",
+  waterfall: "Start with the selected nests’ combined allocation, subtract each nest’s expenses, and see the balance left. This view includes nests with a saved allocation for the period.",
+  pie: "Each slice shows a nest’s share of positive net spending for the selected period.",
+  donut: "Each slice shows a nest’s share of positive net spending for the selected period.",
+  scatter: "Each point is a nest with an allocation and recorded expenses. Points above the diagonal spent more than their allocation.",
+};
+
 function BudgetBalanceMark({
-  x, y, width, height, payload, candle,
-}: BarShapeProps & { candle: boolean }) {
+  x, y, width, height, payload, candle, interactive,
+}: BarShapeProps & { candle: boolean; interactive: boolean }) {
   const { open, high, low, close } = payload as {
     open: number; high: number; low: number; close: number;
   };
@@ -61,7 +82,7 @@ function BudgetBalanceMark({
   const color = close < open ? "#b45309" : "#0f766e";
 
   return (
-    <g stroke={color} strokeWidth={2} cursor="pointer">
+    <g stroke={color} strokeWidth={2} cursor={interactive ? "pointer" : undefined}>
       <line x1={center} x2={center} y1={y} y2={y + height} />
       {candle ? (
         <rect
@@ -89,34 +110,57 @@ function BalanceTooltip({ title, values }: { title: string; values: Array<[strin
 }
 
 export function MonthlySpendAnalysisPlot({
-  kind, months, currency, formatAmount, onSelectMonth, heightClass = "h-60",
+  months, onSelectMonth, ...props
 }: MonthlySpendChartProps & { kind: AnalysisKind }) {
-  const hasAllocation = months.some(({ allocation }) => allocation !== null);
+  return (
+    <SpendAnalysisPlot
+      {...props}
+      scope="month"
+      rows={months.map((month) => ({ ...month, shortLabel: monthName.format(new Date(month.value)) }))}
+      onSelect={onSelectMonth}
+    />
+  );
+}
+
+export function SpendAnalysisPlot({
+  kind, rows, currency, formatAmount, scope, onSelect, heightClass = "h-60",
+}: {
+  kind: AnalysisKind;
+  rows: ReadonlyArray<SpendMonth & { shortLabel: string }>;
+  currency: string;
+  formatAmount: (amount: number) => string;
+  scope: "month" | "nest";
+  onSelect?: (value: string) => void;
+  heightClass?: string;
+}) {
+  const isNest = scope === "nest";
+  const description = (isNest ? nestDescriptions : descriptions)[kind];
+  const clickable = onSelect ? "pointer" : undefined;
   const moneyAxis = {
     tickFormatter: (value: number) => compact.format(value),
     tickLine: false,
     axisLine: false,
     tick: { fill: "#475569", fontSize: 12 },
   };
-  const title = currency ? `${descriptions[kind]} Amounts in ${currency}.` : descriptions[kind];
+  const title = currency ? `${description} Amounts in ${currency}.` : description;
   let chart: ReactElement | null = null;
   let emptyMessage = "";
 
   if (kind === "pie" || kind === "donut") {
-    const colors = ["#7c3aed", "#0f766e", "#b45309"];
-    const slices = months.flatMap((month, index) =>
+    const colors = ["#7c3aed", "#0f766e", "#b45309", "#2563eb", "#be185d", "#4d7c0f", "#7e22ce", "#0369a1"];
+    const slices = rows.flatMap((month, index) =>
       month.expenses !== null && month.expenses > 0
-        ? [{ ...month, shortLabel: monthName.format(new Date(month.value)), fill: colors[index % colors.length] }]
+        ? [{ ...month, fill: colors[index % colors.length] }]
         : [],
     );
     const total = slices.reduce((sum, month) => sum + (month.expenses ?? 0), 0);
-    emptyMessage = "No months have positive recorded expenses for this selection.";
+    emptyMessage = `No ${scope}s have positive recorded expenses for this selection.`;
     if (slices.length) {
       chart = (
         <PieChart title={title}>
           <Pie data={slices} dataKey="expenses" nameKey="shortLabel" innerRadius={kind === "donut" ? "45%" : 0}
-            outerRadius="85%" isAnimationActive={false} cursor="pointer"
-            onClick={(_, index) => onSelectMonth(slices[index].value)} />
+            outerRadius="85%" isAnimationActive={false} cursor={clickable}
+            onClick={(_, index) => onSelect?.(slices[index].value)} />
           <Legend />
           <Tooltip formatter={(value) => typeof value === "number"
             ? `${formatAmount(value)} (${formatPercent.format(value / total)})`
@@ -125,10 +169,10 @@ export function MonthlySpendAnalysisPlot({
       );
     }
   } else if (kind === "scatter") {
-    const points = months.flatMap((month) => month.allocation !== null && month.expenses !== null
+    const points = rows.flatMap((month) => month.allocation !== null && month.expenses !== null
       ? [{ ...month, allocation: month.allocation, expenses: month.expenses }]
       : []);
-    emptyMessage = "No month has both a saved allocation and recorded expenses for this selection.";
+    emptyMessage = `No ${scope} has both a saved allocation and recorded expenses for this selection.`;
     if (points.length) {
       const values = points.flatMap(({ allocation, expenses }) => [allocation, expenses]);
       const domain: [number, number] = [Math.min(0, ...values), Math.max(1, ...values)];
@@ -141,8 +185,8 @@ export function MonthlySpendAnalysisPlot({
             label={{ value: "Expenses", angle: -90, position: "insideLeft", fontSize: 12 }} />
           <ReferenceLine stroke="#64748b" strokeDasharray="4 4"
             segment={[{ x: domain[0], y: domain[0] }, { x: domain[1], y: domain[1] }]} />
-          <Scatter data={points} fill="#7c3aed" isAnimationActive={false} cursor="pointer"
-            onClick={(_, index) => onSelectMonth(points[index].value)} />
+          <Scatter data={points} fill="#7c3aed" isAnimationActive={false} cursor={clickable}
+            onClick={(_, index) => onSelect?.(points[index].value)} />
           <Tooltip content={({ active, payload }) => {
             const month = payload?.[0]?.payload as (typeof points)[number] | undefined;
             return active && month ? <BalanceTooltip title={month.label} values={[
@@ -154,15 +198,16 @@ export function MonthlySpendAnalysisPlot({
       );
     }
   } else if (kind === "waterfall") {
-    const totalAllocation = months.reduce((sum, month) => sum + (month.allocation ?? 0), 0);
+    const waterfallRows = isNest ? rows.filter(({ allocation }) => allocation !== null) : rows;
+    const totalAllocation = waterfallRows.reduce((sum, row) => sum + (row.allocation ?? 0), 0);
     let balance = totalAllocation;
     const steps = [];
-    for (const month of months) {
+    for (const month of waterfallRows) {
       if (month.expenses === null) continue;
       const before = balance;
       balance -= month.expenses;
       steps.push({
-        label: monthName.format(new Date(month.value)),
+        label: month.shortLabel,
         month: month.value,
         amount: -month.expenses,
         balance,
@@ -176,8 +221,10 @@ export function MonthlySpendAnalysisPlot({
       { label: "Balance left", month: null, amount: balance, balance, range: [Math.min(0, balance), Math.max(0, balance)], fill: balance < 0 ? "#b45309" : "#7c3aed" },
     ];
 
-    emptyMessage = "A saved monthly allocation is needed to show the quarter’s remaining balance.";
-    if (hasAllocation) {
+    emptyMessage = isNest
+      ? "No selected nests have a saved allocation for this period."
+      : "A saved monthly allocation is needed to show the quarter’s remaining balance.";
+    if (waterfallRows.some(({ allocation }) => allocation !== null)) {
       chart = (
         <BarChart data={waterfall} title={title}>
           <CartesianGrid vertical={false} stroke="#e2e8f0" strokeDasharray="3 3" />
@@ -187,7 +234,7 @@ export function MonthlySpendAnalysisPlot({
           <Bar dataKey="range" maxBarSize={45} isAnimationActive={false}
             onClick={(_, index) => {
               const month = waterfall[index].month;
-              if (month) onSelectMonth(month);
+              if (month) onSelect?.(month);
             }} />
           <Tooltip content={({ active, payload }) => {
             const step = payload?.[0]?.payload as (typeof waterfall)[number] | undefined;
@@ -200,7 +247,7 @@ export function MonthlySpendAnalysisPlot({
       );
     }
   } else {
-    const candles = months.flatMap((month) => {
+    const candles = rows.flatMap((month) => {
       if (month.allocation === null || month.expenses === null) return [];
       const dayTotals = new Map<string, number>();
       for (const { day, amount } of month.expensesByDay) {
@@ -217,13 +264,13 @@ export function MonthlySpendAnalysisPlot({
       }
       const close = open - month.expenses;
       return [{
-        ...month, shortLabel: monthName.format(new Date(month.value)), open, close,
+        ...month, open, close,
         low: Math.min(low, close), high: Math.max(high, close),
         range: [Math.min(low, close), Math.max(high, close)],
       }];
     });
 
-    emptyMessage = "A month needs both a saved allocation and dated expenses to show a budget balance range.";
+    emptyMessage = `A ${scope} needs both a saved allocation and dated expenses to show a budget balance range.`;
     if (candles.length) {
       chart = (
         <BarChart data={candles} title={title}>
@@ -231,8 +278,8 @@ export function MonthlySpendAnalysisPlot({
           <XAxis dataKey="shortLabel" tickLine={false} axisLine={false} />
           <YAxis {...moneyAxis} domain={["auto", "auto"]} width={60} />
           <Bar dataKey="range" maxBarSize={40} isAnimationActive={false}
-            shape={(props) => <BudgetBalanceMark {...props} candle={kind === "candlestick"} />}
-            onClick={(_, index) => onSelectMonth(candles[index].value)} />
+            shape={(props) => <BudgetBalanceMark {...props} candle={kind === "candlestick"} interactive={Boolean(onSelect)} />}
+            onClick={(_, index) => onSelect?.(candles[index].value)} />
           <Tooltip content={({ active, payload }) => {
             const month = payload?.[0]?.payload as (typeof candles)[number] | undefined;
             return active && month ? <BalanceTooltip title={month.label} values={[
@@ -247,7 +294,7 @@ export function MonthlySpendAnalysisPlot({
 
   return (
     <>
-      <p className="mt-2 text-sm text-slate-600">{descriptions[kind]}</p>
+      <p className="mt-2 text-sm text-slate-600">{description}</p>
       {chart ? (
         <div className={`mt-3 w-full ${heightClass}`}>
           <ResponsiveContainer width="100%" height="100%" minWidth={0}>{chart}</ResponsiveContainer>

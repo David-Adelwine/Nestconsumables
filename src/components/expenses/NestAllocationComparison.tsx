@@ -1,14 +1,18 @@
+import { useState } from "react";
 import {
+  Area,
   Bar,
-  BarChart,
+  ComposedChart,
   CartesianGrid,
   Legend,
+  Line,
   ReferenceLine,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from "recharts";
+import { SpendAnalysisPlot, spendChartTypes, type SpendChartKind } from "./MonthlySpendAnalysisPlot";
 
 type Nest = { id: string; label: string };
 
@@ -16,6 +20,7 @@ export type NestFinancialRow = Nest & {
   allocation: number | null;
   spending: number | null;
   balance: number | null;
+  expensesByDay: ReadonlyArray<{ day: string; amount: number }>;
 };
 
 type NestAllocationComparisonProps = {
@@ -39,6 +44,8 @@ const series = [
 export function NestAllocationComparison({
   nests, rows, selectedNestIds, onSelectionChange, periodLabel, currency, formatAmount,
 }: NestAllocationComparisonProps) {
+  const [chartType, setChartType] = useState<SpendChartKind>("bar");
+  const isSeriesChart = chartType === "bar" || chartType === "line" || chartType === "area";
   const selected = new Set(selectedNestIds ?? nests.map((nest) => nest.id));
   const selectedNests = nests.filter((nest) => selected.has(nest.id));
   const selectedRows = rows.filter((row) => selected.has(row.id));
@@ -54,8 +61,25 @@ export function NestAllocationComparison({
 
   return (
     <section aria-label={title} className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
-      <h2 className="text-lg font-bold text-slate-950">{title}</h2>
-      <p className="mt-1 text-sm text-slate-600">{periodLabel}{currency ? ` · ${currency}` : ""}</p>
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-lg font-bold text-slate-950">{title}</h2>
+          <p className="mt-1 text-sm text-slate-600">{periodLabel}{currency ? ` · ${currency}` : ""}</p>
+        </div>
+        <label className="flex items-center gap-2 text-sm font-medium text-slate-700">
+          Comparison chart type
+          <select
+            value={chartType}
+            onChange={(event) => {
+              const next = spendChartTypes.find(({ value }) => value === event.target.value);
+              if (next) setChartType(next.value);
+            }}
+            className="max-w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
+          >
+            {spendChartTypes.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+          </select>
+        </label>
+      </header>
       <fieldset className="mt-4 rounded-xl border border-slate-200 bg-slate-50 p-3">
         <legend className="px-1 text-sm font-semibold text-slate-800">Nests to compare</legend>
         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -82,11 +106,25 @@ export function NestAllocationComparison({
         </div>
       </fieldset>
 
-      {chartRows.length > 0 ? (
+      {chartRows.length > 0 && !isSeriesChart ? (
+        <SpendAnalysisPlot
+          kind={chartType}
+          scope="nest"
+          rows={chartRows.map((row) => ({
+            ...row,
+            value: row.id,
+            shortLabel: row.label.split(" · ")[0],
+            expenses: row.spending,
+          }))}
+          currency={currency}
+          formatAmount={formatAmount}
+          heightClass="h-72"
+        />
+      ) : chartRows.length > 0 ? (
         <div className="mt-4 max-h-[32rem] overflow-y-auto">
           <div className="w-full" style={{ height: Math.max(190, chartRows.length * 70 + 55) }}>
             <ResponsiveContainer width="100%" height="100%" minWidth={0}>
-              <BarChart data={chartRows} layout="vertical" title="Allocation, spending, and balance by nest" margin={{ right: 20 }}>
+              <ComposedChart data={chartRows} layout="vertical" title="Allocation, spending, and balance by nest" margin={{ right: 20 }}>
                 <CartesianGrid horizontal={false} stroke="#e2e8f0" strokeDasharray="3 3" />
                 <XAxis
                   type="number"
@@ -109,8 +147,17 @@ export function NestAllocationComparison({
                 <Tooltip cursor={{ fill: "#f1f5f9" }}
                   formatter={(value) => typeof value === "number" ? formatAmount(value) : value} />
                 <Legend />
-                {series.map((item) => <Bar key={item.dataKey} {...item} maxBarSize={17} isAnimationActive={false} />)}
-              </BarChart>
+                {series.map(({ dataKey, name, fill }) => {
+                  const props = { dataKey, name, isAnimationActive: false };
+                  if (chartType === "line") {
+                    return <Line key={dataKey} {...props} stroke={fill} strokeWidth={2} dot={{ r: 4 }} />;
+                  }
+                  if (chartType === "area") {
+                    return <Area key={dataKey} {...props} fill={fill} fillOpacity={0.2} stroke={fill} strokeWidth={2} dot={{ r: 4 }} />;
+                  }
+                  return <Bar key={dataKey} {...props} fill={fill} maxBarSize={17} />;
+                })}
+              </ComposedChart>
             </ResponsiveContainer>
           </div>
         </div>

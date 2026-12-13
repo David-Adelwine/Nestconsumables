@@ -15,6 +15,7 @@ type ComparisonEntry = {
   nestId: string;
   category: string;
   month: string;
+  day: string;
   amount: number;
 };
 
@@ -134,6 +135,8 @@ export function FinanceSpendComparisons({
     nest.id, { ...nest, amount: null, entryCount: 0 },
   ]));
   const spendingByCategory = new Map<string, SpendingRow>();
+  const expensesByNest = new Map<string, Array<{ day: string; amount: number }>>();
+
 
   for (const entry of entries) {
     if (period !== "quarter" && entry.month !== period.slice(0, 7)) continue;
@@ -142,6 +145,10 @@ export function FinanceSpendComparisons({
 
     nest.amount = (nest.amount ?? 0) + entry.amount;
     nest.entryCount += 1;
+
+    const datedExpenses = expensesByNest.get(entry.nestId) ?? [];
+    datedExpenses.push({ day: entry.day, amount: entry.amount });
+    expensesByNest.set(entry.nestId, datedExpenses);
 
     if (nestId !== "all" && entry.nestId !== nestId) continue;
     const label = (categoriesByAllocation.get(entry.allocationId)?.label ?? entry.category).trim() || "Unassigned";
@@ -170,6 +177,7 @@ export function FinanceSpendComparisons({
       ...row,
       allocation,
       spending: row.amount,
+      expensesByDay: expensesByNest.get(row.id) ?? [],
       balance: allocation === null ? null : Math.round((allocation - (row.amount ?? 0)) * 100) / 100,
     };
   });

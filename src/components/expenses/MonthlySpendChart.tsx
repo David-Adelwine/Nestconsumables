@@ -16,23 +16,10 @@ import {
 
 import {
   MonthlySpendAnalysisPlot,
-  type AnalysisKind,
+  spendChartTypes,
+  type SpendChartKind,
   type MonthlySpendChartProps,
 } from "./MonthlySpendAnalysisPlot";
-
-type ChartType = "bar" | "line" | "area" | AnalysisKind;
-
-const chartTypes: ReadonlyArray<{ value: ChartType; label: string }> = [
-  { value: "bar", label: "Bar chart" },
-  { value: "line", label: "Line chart" },
-  { value: "area", label: "Area chart" },
-  { value: "candlestick", label: "Candlestick chart" },
-  { value: "ohlc", label: "OHLC chart" },
-  { value: "waterfall", label: "Waterfall chart" },
-  { value: "pie", label: "Pie chart" },
-  { value: "donut", label: "Donut chart" },
-  { value: "scatter", label: "Scatter plot" },
-];
 
 const series = [
   { dataKey: "allocation", name: "Allocation", color: "#7c3aed" },
@@ -51,7 +38,7 @@ export function MonthlySpendChart({
   onSelectMonth,
   heightClass = "h-60",
 }: MonthlySpendChartProps) {
-  const [chartType, setChartType] = useState<ChartType>("bar");
+  const [chartType, setChartType] = useState<SpendChartKind>("bar");
   const isComparison = chartType === "bar" || chartType === "line" || chartType === "area";
   const hasAllocation = months.some((month) => month.allocation !== null);
   const hasExpenses = months.some((month) => month.expenses !== null);
@@ -89,12 +76,12 @@ export function MonthlySpendChart({
           <select
             value={chartType}
             onChange={(event) => {
-              const next = chartTypes.find(({ value }) => value === event.target.value);
+              const next = spendChartTypes.find(({ value }) => value === event.target.value);
               if (next) setChartType(next.value);
             }}
             className="max-w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-slate-900"
           >
-            {chartTypes.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
+            {spendChartTypes.map(({ value, label }) => <option key={value} value={value}>{label}</option>)}
           </select>
         </label>
       </figcaption>
