@@ -8,6 +8,7 @@ import {
   XAxis,
   YAxis,
 } from "recharts";
+import { NestAllocationComparison, type NestFinancialRow } from "./NestAllocationComparison";
 
 type ComparisonEntry = {
   allocationId: string;
@@ -22,7 +23,11 @@ type SpendingRow = NamedRow & { amount: number | null; entryCount: number };
 
 type FinanceSpendComparisonsProps = {
   entries: ComparisonEntry[];
-  categories: NamedRow[];
+  categories: Array<NamedRow & { nestId: string }>;
+  monthlyAllocations: Array<{ allocationId: string; month: string; amount: number }>;
+  quarterlyAllocations: Array<{ nestId: string; amount: number }>;
+  comparisonNestIds: string[] | null;
+  onComparisonNestIdsChange: (ids: string[] | null) => void;
   nests: NamedRow[];
   nestId: string;
   period: string;
@@ -121,9 +126,10 @@ function SpendComparison({
 }
 
 export function FinanceSpendComparisons({
-  entries, categories, nests, nestId, period, periodLabel, currency, formatAmount,
+  entries, categories, monthlyAllocations, quarterlyAllocations, nests, nestId, period,
+  periodLabel, currency, formatAmount, comparisonNestIds, onComparisonNestIdsChange,
 }: FinanceSpendComparisonsProps) {
-  const labelsByAllocation = new Map(categories.map(({ id, label }) => [id, label]));
+  const categoriesByAllocation = new Map(categories.map((category) => [category.id, category]));
   const spendingByNest = new Map<string, SpendingRow>(nests.map((nest) => [
     nest.id, { ...nest, amount: null, entryCount: 0 },
   ]));
@@ -138,7 +144,7 @@ export function FinanceSpendComparisons({
     nest.entryCount += 1;
 
     if (nestId !== "all" && entry.nestId !== nestId) continue;
-    const label = (labelsByAllocation.get(entry.allocationId) ?? entry.category).trim() || "Unassigned";
+    const label = (categoriesByAllocation.get(entry.allocationId)?.label ?? entry.category).trim() || "Unassigned";
     const id = label.toLowerCase();
     const category = spendingByCategory.get(id) ?? { id, label, amount: 0, entryCount: 0 };
     category.amount = (category.amount ?? 0) + entry.amount;
@@ -146,23 +152,45 @@ export function FinanceSpendComparisons({
     spendingByCategory.set(id, category);
   }
 
+  const allocationsByNest = new Map<string, number>();
+  for (const allocation of monthlyAllocations) {
+    if (period !== "quarter" && allocation.month !== period) continue;
+    const category = categoriesByAllocation.get(allocation.allocationId);
+    if (!category) continue;
+    const total = allocationsByNest.get(category.nestId) ?? 0;
+    allocationsByNest.set(category.nestId, total + allocation.amount);
+  }
+  // Older quarters can have a saved nest total without a monthly breakdown.
+  const quarterlyTotals = period === "quarter"
+    ? new Map(quarterlyAllocations.map(({ nestId, amount }) => [nestId, amount]))
+    : new Map<string, number>();
+  const nestRows: NestFinancialRow[] = [...spendingByNest.values()].sort(bySpend).map((row) => {
+    const allocation = allocationsByNest.get(row.id) ?? quarterlyTotals.get(row.id) ?? null;
+    return {
+      ...row,
+      allocation,
+      spending: row.amount,
+      balance: allocation === null ? null : Math.round((allocation - (row.amount ?? 0)) * 100) / 100,
+    };
+  });
   const categoryScope = spendingByNest.get(nestId)?.label ?? "All available nests";
 
   return (
-    <div className="grid gap-5 xl:grid-cols-2">
+    <div className="space-y-5">
+      <NestAllocationComparison
+        nests={nests}
+        rows={nestRows}
+        selectedNestIds={comparisonNestIds}
+        onSelectionChange={onComparisonNestIdsChange}
+        periodLabel={periodLabel}
+        currency={currency}
+        formatAmount={formatAmount}
+      />
       <SpendComparison
         title="Spending by category"
         detail={`${periodLabel} · ${categoryScope}`}
         rows={[...spendingByCategory.values()].sort(bySpend)}
         color="#7c3aed"
-        currency={currency}
-        formatAmount={formatAmount}
-      />
-      <SpendComparison
-        title="Spending by nest"
-        detail={`${periodLabel} · All available nests`}
-        rows={[...spendingByNest.values()].sort(bySpend)}
-        color="#0f766e"
         currency={currency}
         formatAmount={formatAmount}
       />

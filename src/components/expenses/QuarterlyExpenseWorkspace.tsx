@@ -337,6 +337,7 @@ export function QuarterlyExpenseWorkspace({
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("quarter");
   const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState("");
+  const [comparisonNestIds, setComparisonNestIds] = useState<string[] | null>(null);
   const monthlySpendDetailsRef = useRef<HTMLDetailsElement>(null);
   const [monthlyControlCategoryChoice, setMonthlyControlCategoryChoice] = useState("all");
   const [allocationMonthView, setAllocationMonthView] = useState("quarter");
@@ -1130,6 +1131,7 @@ if (isAnalysis) {
               setCountry(event.target.value);
               setCycleId("");
               setMonthlyControlNestChoice("");
+              setComparisonNestIds(null);
               setMonthlyControlCategoryChoice("all");
               setSelectedSpendMonth("quarter");
             }}
@@ -1183,7 +1185,19 @@ if (isAnalysis) {
             categories={data.allocationBuckets.map((bucket) => ({
               id: String(bucket.allocation_id),
               label: text(bucket.allocation_name, "Unassigned"),
+              nestId: String(bucket.nest_id),
             }))}
+            monthlyAllocations={data.monthlyAllocations.map((row) => ({
+              allocationId: String(row.allocation_id),
+              month: String(row.month_start).slice(0, 10),
+              amount: numberValue(row.allocated_amount),
+            }))}
+            quarterlyAllocations={data.allocations.map((row) => ({
+              nestId: String(row.nest_id),
+              amount: numberValue(row.allocation_amount),
+            }))}
+            comparisonNestIds={comparisonNestIds}
+            onComparisonNestIdsChange={setComparisonNestIds}
             nests={data.nests.map((nest) => ({
               id: String(getNestId(nest)),
               label: typeof nest === "object" && nest.code

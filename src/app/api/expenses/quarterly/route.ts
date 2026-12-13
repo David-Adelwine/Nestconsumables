@@ -372,7 +372,7 @@ export async function GET(request: Request) {
       if (!selectedCycle || !nests.length) return NextResponse.json(scope, { headers });
 
       const nestIds = nests.map((nest) => nest.nest_id);
-      const [entries, allocationBuckets] = await Promise.all([
+      const [entries, allocationBuckets, allocations] = await Promise.all([
         readAnalysisPages((from, to) => supabase
           .from("app_expense_entries")
           .select("expense_id, nest_id, allocation_id, expense_date, created_at, actual_amount, amount, status, summary_group, category, expense_type, gl_code")
@@ -383,6 +383,13 @@ export async function GET(request: Request) {
         readAnalysisPages((from, to) => supabase
           .from("app_expense_allocation_buckets")
           .select("allocation_id, nest_id, allocation_name")
+          .eq("cycle_id", selectedCycle.cycle_id)
+          .in("nest_id", nestIds)
+          .order("allocation_id")
+          .range(from, to)),
+        readAnalysisPages((from, to) => supabase
+          .from("app_expense_nest_allocations")
+          .select("nest_id, allocation_amount")
           .eq("cycle_id", selectedCycle.cycle_id)
           .in("nest_id", nestIds)
           .order("allocation_id")
@@ -402,7 +409,7 @@ export async function GET(request: Request) {
           .range(from, to));
         monthlyAllocations.push(...rows);
       }
-      return NextResponse.json({ ...scope, entries, allocationBuckets, monthlyAllocations }, { headers });
+      return NextResponse.json({ ...scope, entries, allocationBuckets, monthlyAllocations, allocations }, { headers });
     }
 
     const cycleIds = cycles.map((cycle) => cycle.cycle_id);
