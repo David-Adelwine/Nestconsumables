@@ -60,7 +60,7 @@ export function NestAllocationComparison({
   }
 
   return (
-    <section aria-label={title} className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+    <section id="finance-compare-nests" aria-label={title} className="min-w-0 scroll-mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <header className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-bold text-slate-950">{title}</h2>

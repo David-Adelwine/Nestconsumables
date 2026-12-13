@@ -1,3 +1,4 @@
+import type { ReactNode } from "react";
 import {
   Bar,
   BarChart,
@@ -23,6 +24,7 @@ type NamedRow = { id: string; label: string };
 type SpendingRow = NamedRow & { amount: number | null; entryCount: number };
 
 type FinanceSpendComparisonsProps = {
+  overview: ReactNode;
   entries: ComparisonEntry[];
   categories: Array<NamedRow & { nestId: string }>;
   monthlyAllocations: Array<{ allocationId: string; month: string; amount: number }>;
@@ -57,7 +59,7 @@ function SpendComparison({
   const chartHeight = Math.max(150, chartRows.length * 34 + 40);
 
   return (
-    <section aria-label={title} className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+    <section id="finance-categories" aria-label={title} className="min-w-0 scroll-mt-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <h2 className="text-lg font-bold text-slate-950">{title}</h2>
       <p className="mt-1 text-sm text-slate-600">{detail}{currency ? ` · ${currency}` : ""}</p>
       {chartRows.length ? (
@@ -127,7 +129,7 @@ function SpendComparison({
 }
 
 export function FinanceSpendComparisons({
-  entries, categories, monthlyAllocations, quarterlyAllocations, nests, nestId, period,
+  overview, entries, categories, monthlyAllocations, quarterlyAllocations, nests, nestId, period,
   periodLabel, currency, formatAmount, comparisonNestIds, onComparisonNestIdsChange,
 }: FinanceSpendComparisonsProps) {
   const categoriesByAllocation = new Map(categories.map((category) => [category.id, category]));
@@ -183,22 +185,51 @@ export function FinanceSpendComparisons({
   });
   const categoryScope = spendingByNest.get(nestId)?.label ?? "All available nests";
 
+  const overviewRows = nestRows.filter((row) => nestId === "all" || nestId === row.id);
+  const allocation = overviewRows.reduce((sum, row) => sum + (row.allocation ?? 0), 0);
+  const spending = overviewRows.reduce((sum, row) => sum + (row.spending ?? 0), 0);
+  const hasAllocation = overviewRows.some((row) => row.allocation !== null);
+  const hasSpending = overviewRows.some((row) => row.spending !== null);
+  const balance = Math.round((allocation - spending) * 100) / 100;
+  const metrics = [
+    { label: "Total allocation", value: hasAllocation ? formatAmount(allocation) : "—", detail: "Saved budgets for the period" },
+    { label: "Recorded expenses", value: hasSpending ? formatAmount(spending) : "—", detail: hasSpending ? "Includes entries awaiting review" : "No expenses recorded" },
+    { label: "Remaining balance", value: hasAllocation ? formatAmount(balance) : "—", detail: "Saved allocation less recorded expenses" },
+    { label: "Budget used", value: allocation > 0 ? `${Math.round((spending / allocation) * 100)}%` : "—", detail: `${overviewRows.length} ${overviewRows.length === 1 ? "nest" : "nests"} · All categories` },
+  ];
+
   return (
     <div className="space-y-5">
+      <section aria-label="Financial overview" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+        {metrics.map(({ label, value, detail }, index) => (
+          <article key={label} className={index === 2
+            ? "min-w-0 rounded-xl border border-violet-200 bg-violet-50 p-4 shadow-sm"
+            : "min-w-0 rounded-xl border border-slate-200 bg-white p-4 shadow-sm"}>
+            <h2 className="text-sm font-semibold text-slate-700">{label}</h2>
+            <p className={index === 2 && hasAllocation && balance < 0
+              ? "mt-1 break-words text-2xl font-bold tracking-tight text-rose-700 tabular-nums"
+              : "mt-1 break-words text-2xl font-bold tracking-tight text-slate-950 tabular-nums"}>{value}</p>
+            <p className="mt-1 text-xs text-slate-600">{detail}</p>
+          </article>
+        ))}
+      </section>
+      <div className="grid gap-5 xl:grid-cols-[minmax(0,3fr)_minmax(0,2fr)] xl:items-start">
+        {overview}
+        <SpendComparison
+          title="Spending by category"
+          detail={`${periodLabel} · ${categoryScope}`}
+          rows={[...spendingByCategory.values()].sort(bySpend)}
+          color="#7c3aed"
+          currency={currency}
+          formatAmount={formatAmount}
+        />
+      </div>
       <NestAllocationComparison
         nests={nests}
         rows={nestRows}
         selectedNestIds={comparisonNestIds}
         onSelectionChange={onComparisonNestIdsChange}
         periodLabel={periodLabel}
-        currency={currency}
-        formatAmount={formatAmount}
-      />
-      <SpendComparison
-        title="Spending by category"
-        detail={`${periodLabel} · ${categoryScope}`}
-        rows={[...spendingByCategory.values()].sort(bySpend)}
-        color="#7c3aed"
         currency={currency}
         formatAmount={formatAmount}
       />

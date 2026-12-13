@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
-import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
+import { canAccessFinanceDashboard, getUserContext, hasRole } from "@/lib/auth/get-user-context";
 
 type AppUser = NonNullable<Awaited<ReturnType<typeof getUserContext>>>;
 type Supabase = Awaited<ReturnType<typeof createClient>>;
@@ -147,6 +147,7 @@ function normalizeRequestBody(value: unknown): Record<string, unknown> {
 async function accessibleNests(
   supabase: Supabase,
   user: AppUser,
+  financeScope = false,
 ): Promise<NestRow[]> {
   const found = new Map<number, NestRow>();
   const baseQuery = () =>
@@ -176,12 +177,6 @@ async function accessibleNests(
     ...new Set(user.countryAccess.map((value) => value.trim()).filter(Boolean)),
   ];
 
-  if (countries.length) {
-    const { data, error } = await baseQuery().in("country", countries);
-    if (error) throw new Error(error.message);
-    addRows(data as unknown[] | null);
-  }
-
   const assignedIds = [
     ...new Set(
       user.nestAccess
@@ -189,6 +184,14 @@ async function accessibleNests(
         .filter((id) => Number.isSafeInteger(id) && id > 0),
     ),
   ];
+
+  // A nest or region grant narrows Finance analytics when the account also has country access.
+  const hasSpecificScope = assignedIds.length > 0 || user.regionAccess.length > 0;
+  if (countries.length && (!financeScope || !hasSpecificScope)) {
+    const { data, error } = await baseQuery().in("country", countries);
+    if (error) throw new Error(error.message);
+    addRows(data as unknown[] | null);
+  }
 
   if (assignedIds.length) {
     const { data, error } = await baseQuery().in("nest_id", assignedIds);
@@ -218,7 +221,11 @@ async function accessibleNests(
     }
   }
 
-  return [...found.values()];
+  const nests = [...found.values()];
+  if (!financeScope || !countries.length) return nests;
+
+  const allowedCountries = new Set(countries.map((country) => country.toUpperCase()));
+  return nests.filter((nest) => nest.country && allowedCountries.has(nest.country.toUpperCase()));
 }
 
 async function readCycle(supabase: Supabase, cycleId: string) {
@@ -260,8 +267,14 @@ export async function GET(request: Request) {
       );
     }
 
+    const params = new URL(request.url).searchParams;
+    const isAnalytics = params.get("analytics") === "1";
+    if (isAnalytics && !canAccessFinanceDashboard(user)) {
+      return NextResponse.json({ error: "You do not have Finance dashboard access." }, { status: 403 });
+    }
+
     const supabase = await createClient();
-    const allNests = await accessibleNests(supabase, user);
+    const allNests = await accessibleNests(supabase, user, isAnalytics);
     const countries = [
       ...new Set(
         allNests
@@ -270,7 +283,6 @@ export async function GET(request: Request) {
       ),
     ].sort();
 
-    const params = new URL(request.url).searchParams;
     const requestedCycleId = params.get("cycleId");
     const requestedCountry = params.get("country");
     let cycleCountry: string | null = null;
@@ -288,10 +300,22 @@ export async function GET(request: Request) {
       cycleCountry = cycleScope?.country ?? null;
     }
 
-    // A quarter ID is authoritative. This prevents a stale/default country
-    // selection from loading a different country's workspace.
-    const country =
-      cycleCountry ?? requestedCountry ?? (countries.length === 1 ? countries[0] : "");
+    // A quarter ID is authoritative. Without a filter, Finance opens the latest accessible quarter.
+    let defaultCountry = countries.length === 1 || isAnalytics ? countries[0] ?? "" : "";
+    if (isAnalytics && !cycleCountry && !requestedCountry && countries.length > 1) {
+      const { data: latestQuarter, error } = await supabase
+        .from("app_expense_cycles")
+        .select("country")
+        .in("country", countries)
+        .order("fiscal_year", { ascending: false })
+        .order("quarter", { ascending: false })
+        .order("country")
+        .limit(1)
+        .maybeSingle();
+      if (error) throw new Error(error.message);
+      defaultCountry = latestQuarter?.country ?? defaultCountry;
+    }
+    const country = cycleCountry ?? requestedCountry ?? defaultCountry;
 
     if (
       country &&
@@ -355,7 +379,7 @@ export async function GET(request: Request) {
       );
     }
 
-    if (params.get("analytics") === "1") {
+    if (isAnalytics) {
       const scope = {
         countries,
         country,

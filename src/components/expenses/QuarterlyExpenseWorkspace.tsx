@@ -106,6 +106,8 @@ function getCountryValue(item: Row | string) {
   );
 }
 
+const financeCountryNames = new Intl.DisplayNames(["en"], { type: "region" });
+
 function getCountryLabel(item: Row | string, value: string) {
   if (typeof item === "string") return item;
 
@@ -336,7 +338,7 @@ export function QuarterlyExpenseWorkspace({
     unitCost: "",
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("quarter");
-  const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState("");
+  const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState(mode === "analysis" ? "all" : "");
   const [comparisonNestIds, setComparisonNestIds] = useState<string[] | null>(null);
   const monthlySpendDetailsRef = useRef<HTMLDetailsElement>(null);
   const [monthlyControlCategoryChoice, setMonthlyControlCategoryChoice] = useState("all");
@@ -378,11 +380,12 @@ export function QuarterlyExpenseWorkspace({
   const activeSpendPeriod = selectedSpendMonth === "quarter" || quarterMonths.some((month) => month.value === selectedSpendMonth)
     ? selectedSpendMonth
     : "quarter";
-  const monthlyControlNestId = monthlyControlNestChoice === "all" || data.nests.some(
-    (nest) => String(getNestId(nest)) === monthlyControlNestChoice,
-  )
-    ? monthlyControlNestChoice
-    : "";
+  const nestChoiceAvailable = data.nests.some((nest) => String(getNestId(nest)) === monthlyControlNestChoice);
+  const monthlyControlNestId = isAnalysis && data.nests.length === 1
+    ? String(getNestId(data.nests[0]))
+    : nestChoiceAvailable || monthlyControlNestChoice === "all" || isAnalysis
+      ? (nestChoiceAvailable ? monthlyControlNestChoice : "all")
+      : "";
   const activeAllocationMonthView = allocationMonthView === "quarter" || quarterMonths.some((month) => month.value === allocationMonthView)
     ? allocationMonthView
     : "quarter";
@@ -938,8 +941,8 @@ function analysisNestField(countryCode: string, disabled = false) {
           setMonthlyControlCategoryChoice("all");
         }}
       >
-        <option value="">Select a nest</option>
-        <option value="all">All nests in {countryCode}</option>
+        {(!isAnalysis || disabled) && <option value="">Select a nest</option>}
+        {(!isAnalysis || data.nests.length > 1) && <option value="all">All accessible nests{isAnalysis ? "" : ` in ${countryCode}`}</option>}
         {data.nests.map((nest) => {
           const nestId = String(getNestId(nest) ?? "");
           return (
@@ -954,31 +957,38 @@ function analysisNestField(countryCode: string, disabled = false) {
   );
 }
 
+function spendPeriodField(disabled = false) {
+  return (
+    <Field label="Period">
+      <select
+        className={selectClass}
+        value={activeSpendPeriod}
+        disabled={disabled}
+        onChange={(event) => setSelectedSpendMonth(event.target.value)}
+      >
+        <option value="quarter">Full quarter</option>
+        {quarterMonths.map((month) => <option key={month.value} value={month.value}>{month.label}</option>)}
+      </select>
+    </Field>
+  );
+}
+
 function monthlyAnalysis() {
   if (!selectedCycle) return null;
   return (
-    <section className="rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
+    <section className="min-w-0 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm">
       <div className="mb-4">
         <SectionHeading
-          eyebrow="Budget and actual spend"
-          title={isAnalysis ? "Quarterly spending analysis" : "Monthly allocation details"}
+          eyebrow="Monthly trend"
+          title={isAnalysis ? "Allocation vs. spending" : "Monthly allocation details"}
           description={isAnalysis
-            ? "Compare allocation and expenses across the quarter. Use Period to update the spending breakdown and comparisons."
+            ? "Select a month in the chart to open its breakdown."
             : "Filter planned allocations and recorded expenses together by nest, month, and budget category. Expand the matching details when you need the breakdown."}
         />
       </div>
-      <div className={cx("grid gap-3 rounded-xl border border-violet-100 bg-violet-50/50 p-4 sm:grid-cols-2", !isAnalysis && "xl:grid-cols-3")}>
+      <div className={isAnalysis ? "max-w-xs" : "grid gap-3 rounded-xl border border-violet-100 bg-violet-50/50 p-4 sm:grid-cols-2 xl:grid-cols-3"}>
         {!isAnalysis && analysisNestField(country)}
-        <Field label="Period">
-          <select
-            className={selectClass}
-            value={activeSpendPeriod}
-            onChange={(event) => setSelectedSpendMonth(event.target.value)}
-          >
-            <option value="quarter">Full quarter · total budget and spend</option>
-            {quarterMonths.map((month) => <option key={`spend-period-${month.value}`} value={month.value}>{month.label}</option>)}
-          </select>
-        </Field>
+        {!isAnalysis && spendPeriodField()}
         <Field label="Budget category">
           <select
             className={selectClass}
@@ -999,7 +1009,7 @@ function monthlyAnalysis() {
         <>
           <MonthlySpendChart
             months={monthlySpendChartData}
-            heightClass={isAnalysis ? "h-72 lg:h-96" : undefined}
+            heightClass={isAnalysis ? "h-64 lg:h-72" : undefined}
             currency={currency}
             formatAmount={(value) => money(value, currency)}
             onSelectMonth={(month) => {
@@ -1115,22 +1125,39 @@ if (isAnalysis) {
     (!cycleId || String(data.selectedCycle?.cycle_id) === cycleId),
   );
   const canAnalyzeQuarter = isLoadedSelection && !loading && !errorMessage && Boolean(selectedCycle);
+  const countryName = (code: string) => /^[A-Z]{2}$/.test(code) ? financeCountryNames.of(code) ?? code : code;
+  const selectedNest = data.nests.find((nest) => String(getNestId(nest)) === monthlyControlNestId);
+  const scopeLabel = selectedNest ? getNestLabel(selectedNest) : `${data.nests.length} accessible ${data.nests.length === 1 ? "nest" : "nests"}`;
   return (
-    <div className="mx-auto max-w-7xl space-y-5">
-      <header>
-        <h1 className="text-3xl font-bold tracking-tight text-slate-950">Finance dashboard</h1>
-        <p className="mt-2 text-sm text-slate-600">Review quarterly allocations, spending, and remaining budgets by nest.</p>
+    <div id="finance-overview" className="mx-auto max-w-[93rem] scroll-mt-6 space-y-5">
+      <header className="flex flex-wrap items-end justify-between gap-4 rounded-2xl border border-violet-100 bg-gradient-to-br from-violet-100/80 via-white to-white px-5 py-5 sm:px-7">
+        <div>
+          <p className="text-xs font-bold uppercase tracking-widest text-violet-800">Operations finance</p>
+          <h1 className="mt-1 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">Finance dashboard</h1>
+          <p className="mt-2 text-sm font-medium text-slate-600">
+            {canAnalyzeQuarter && selectedCycle
+              ? `${countryName(analysisCountry)} · ${activeSpendPeriod === "quarter" ? `Q${selectedCycle.quarter} ${selectedCycle.fiscal_year}` : monthlySpendPeriodLabel} · ${scopeLabel}`
+              : "Quarterly allocations, spending, and balances"}
+          </p>
+        </div>
+        {canAnalyzeQuarter && data.nests.length > 0 && (
+          <nav aria-label="Finance overview sections" className="flex flex-wrap gap-1 text-sm font-semibold text-violet-800">
+            <a className="rounded-lg bg-violet-100 px-3 py-2" href="#finance-overview">Overview</a>
+            <a className="rounded-lg px-3 py-2 hover:bg-violet-100" href="#finance-categories">Categories</a>
+            <a className="rounded-lg px-3 py-2 hover:bg-violet-100" href="#finance-compare-nests">Compare nests</a>
+          </nav>
+        )}
       </header>
-      <section aria-label="Finance filters" className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-3">
+      <section aria-label="Finance filters" className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4 shadow-sm sm:grid-cols-2 lg:grid-cols-4">
         <Field label="Country">
           <select
             className={selectClass}
             value={analysisCountry}
-            disabled={!data.countries.length}
+            disabled={data.countries.length <= 1}
             onChange={(event) => {
               setCountry(event.target.value);
               setCycleId("");
-              setMonthlyControlNestChoice("");
+              setMonthlyControlNestChoice("all");
               setComparisonNestIds(null);
               setMonthlyControlCategoryChoice("all");
               setSelectedSpendMonth("quarter");
@@ -1139,7 +1166,7 @@ if (isAnalysis) {
             <option value="" disabled>Select a country</option>
             {data.countries.map((item) => {
               const value = String(getCountryValue(item) ?? "");
-              return value ? <option key={value} value={value}>{getCountryLabel(item, value)}</option> : null;
+              return value ? <option key={value} value={value}>{typeof item === "string" ? countryName(value) : getCountryLabel(item, value)}</option> : null;
             })}
           </select>
         </Field>
@@ -1163,6 +1190,7 @@ if (isAnalysis) {
           </select>
         </Field>
         {analysisNestField(analysisCountry, !canAnalyzeQuarter || !data.nests.length)}
+        {spendPeriodField(!canAnalyzeQuarter)}
       </section>
       {errorMessage ? (
         <div role="alert" className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-rose-200 bg-rose-50 p-4 text-sm text-rose-800">
@@ -1170,7 +1198,14 @@ if (isAnalysis) {
           {refreshButton()}
         </div>
       ) : loading || (analysisCountry && !isLoadedSelection) ? (
-        <p role="status" className="rounded-xl border border-slate-200 bg-white p-5 text-sm text-slate-600">Loading quarterly analysis…</p>
+        <div role="status" className="space-y-3">
+          <p className="text-sm font-medium text-slate-600">Loading quarterly analysis…</p>
+          <div aria-hidden="true" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+            {Array.from({ length: 4 }, (_, index) => (
+              <div key={index} className="h-24 rounded-xl border border-slate-200 bg-white motion-safe:animate-pulse" />
+            ))}
+          </div>
+        </div>
       ) : !analysisCountry ? (
         <EmptyState>{data.countries.length ? "Select a country to view its quarters." : "No countries are available for your account."}</EmptyState>
       ) : !selectedCycle ? (
@@ -1178,9 +1213,8 @@ if (isAnalysis) {
       ) : !data.nests.length ? (
         <EmptyState>No nests are available for this country.</EmptyState>
       ) : (
-        <>
-          {monthlyAnalysis()}
-          <FinanceSpendComparisons
+        <FinanceSpendComparisons
+            overview={monthlyAnalysis()}
             entries={monthlyEntries}
             categories={data.allocationBuckets.map((bucket) => ({
               id: String(bucket.allocation_id),
@@ -1209,8 +1243,7 @@ if (isAnalysis) {
             periodLabel={monthlySpendPeriodLabel}
             currency={currency}
             formatAmount={(amount) => money(amount, currency)}
-          />
-        </>
+        />
       )}
     </div>
   );

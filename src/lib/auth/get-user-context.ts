@@ -152,3 +152,6 @@ export function hasRole(
 ): boolean {
   return Boolean(user?.isActive && user.roles.includes(role));
 }
+export function canAccessFinanceDashboard(user: AppUserContext | null): boolean {
+  return hasRole(user, "it_admin") || hasRole(user, "finance") || hasRole(user, "business_ops_manager");
+}
