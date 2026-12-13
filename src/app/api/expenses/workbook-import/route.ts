@@ -406,25 +406,21 @@ export async function POST(request: Request) {
     const admin = createAdminClient();
     const bytes = new Uint8Array(await upload.arrayBuffer());
     const fileHash = workbookSha256(bytes);
-    const { data: priorBatch, error: priorBatchError } = await admin
-      .from("app_expense_workbook_batches")
-      .select("batch_id, source_period, status, nest_count, line_count, imported_at")
-      .eq("file_sha256", fileHash)
-      .maybeSingle();
-    if (priorBatchError) throw new Error(priorBatchError.message);
-    if (priorBatch) {
-      const { data: savedImports, error: savedError } = await admin.from("app_expense_workbook_imports")
-        .select("import_id, country, status, purchase_request_id, app_expense_cycles!inner(status)")
-        .eq("batch_id", priorBatch.batch_id);
-      if (savedError) throw new Error(savedError.message);
-      const imports = (savedImports ?? []) as unknown as Array<{
-        import_id: string;
-        country: string;
-        status: string;
-        purchase_request_id: string | null;
-        app_expense_cycles: { status: string };
-      }>;
-      if (!imports.length || imports.some((row) => !canManageCountry(user, row.country))) {
+    const { data: savedImports, error: savedError } = await admin.from("app_expense_workbook_imports")
+      .select("import_id, country, source_period, status, purchase_request_id, app_expense_cycles!inner(status)")
+      .eq("file_sha256", fileHash);
+    if (savedError) throw new Error(savedError.message);
+    const imports = (savedImports ?? []) as unknown as Array<{
+      import_id: string;
+      country: string;
+      source_period: string;
+      status: string;
+      purchase_request_id: string | null;
+      app_expense_cycles: { status: string };
+    }>;
+    if (imports.length) {
+      const period = imports[0].source_period;
+      if (imports.some((row) => !canManageCountry(user, row.country))) {
         return jsonError("You need access to all countries in the saved workbook.", 403);
       }
       const eligible = imports.filter((row) => ["closed", "approved"].includes(row.app_expense_cycles.status)
@@ -438,14 +434,25 @@ export async function POST(request: Request) {
           p_user_id: user.userId,
         });
         if (error) return jsonError(error.message, 409);
-        return NextResponse.json({ historical, existingHistorical: { period: priorBatch.source_period, nestCount: eligible.length } });
+        return NextResponse.json({ historical, existingHistorical: { period: period, nestCount: eligible.length } });
       }
-      return jsonError(`This workbook is already imported for ${priorBatch.source_period}.`, 409, {
+      return jsonError(`This workbook is already imported for ${period}.`, 409, {
         alreadyImported: true,
-        existingHistorical: eligible.length ? { period: priorBatch.source_period, nestCount: eligible.length } : null,
+        existingHistorical: eligible.length ? { period: period, nestCount: eligible.length } : null,
       });
     }
     if (mode === "historical") return jsonError("The original imported workbook could not be matched.", 404);
+    const { data: priorBatch, error: priorBatchError } = await admin.from("app_expense_workbook_batches")
+      .select("batch_id").eq("file_sha256", fileHash).maybeSingle();
+    if (priorBatchError) {
+      if (["42P01", "PGRST205"].includes(priorBatchError.code)) {
+        return jsonError("New workbook uploads require the consolidated batch schema in the connected database.", 409);
+      }
+      throw new Error(priorBatchError.message);
+    }
+    if (priorBatch) {
+      return jsonError("A batch already exists for this workbook, but its saved nest imports could not be found.", 409);
+    }
     const sheets = parseXlsxWorkbook(bytes);
     const { data: nestsData, error: nestsError } = await admin
       .from("company_nests")

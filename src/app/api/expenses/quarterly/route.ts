@@ -479,6 +479,7 @@ export async function GET(request: Request) {
       return NextResponse.json({
         ...scope, entries, allocationBuckets, monthlyAllocations, allocations,
         workbookFinance: workbookReport.data, workbookPlannedCosts,
+        workbookReportingAvailable: workbookReport.error === null,
       }, { headers });
     }
 

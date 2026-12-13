@@ -13,11 +13,15 @@ export function WorkbookCostAnalysis({
   categoryName,
   formatAmount,
   periodLabel,
+  hasQuarterCosts,
+  reportingAvailable,
 }: {
   costs: WorkbookCost[];
   categoryName: (cost: WorkbookCost) => string;
   formatAmount: (amount: number) => string;
   periodLabel: string;
+  hasQuarterCosts: boolean;
+  reportingAvailable: boolean | null;
 }) {
   const { totals, rows } = summarizeWorkbookCosts(costs, categoryName);
   const chartRows = rows.slice(0, 12);
@@ -29,6 +33,9 @@ export function WorkbookCostAnalysis({
       <p className="mt-1 text-sm text-slate-600">
         {periodLabel} · Workbook spend includes confirmed stock receipts and, when selected, applied historical costs.
       </p>
+      {reportingAvailable === false && <p role="status" className="mt-3 rounded-lg bg-amber-50 p-3 text-sm text-amber-950">
+        The connected database has not exposed workbook spend reporting. Ask an administrator to check the workbook migration for this deployment.
+      </p>}
       <dl className="mt-4 grid gap-3 sm:grid-cols-3">
         {costSeries.map(({ key, label }) => (
           <div key={key} className="rounded-xl bg-slate-50 p-3">
@@ -73,7 +80,9 @@ export function WorkbookCostAnalysis({
             </div>
           </details>
         </>
-      ) : <p className="mt-3 text-sm text-slate-600">No workbook costs match this selection.</p>}
+      ) : <p className="mt-3 text-sm text-slate-600">{hasQuarterCosts
+        ? "No workbook costs match this selection. Try Full quarter or All spending."
+        : "No imported workbook costs were found for this quarter. Select the workbook’s quarter, or verify the saved import in Procurement."}</p>}
     </section>
   );
 }

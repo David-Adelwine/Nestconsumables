@@ -78,6 +78,9 @@ type DashboardData = {
     created_at: string;
   }>;
   workbookImportReady?: boolean;
+  newWorkbookImportReady?: boolean;
+  canViewFinance: boolean;
+  nestsWithWorkbookOrders: string[];
   importedRequisitions: ImportedRequisition[];
 };
 
@@ -163,6 +166,9 @@ export default function ProcurementPage() {
 
   const items = data?.items ?? [];
   const currency = data?.currencyCode ?? "GHS";
+  const otherNestsWithImports = (data?.nests ?? []).filter(
+    (nest) => nest.id !== nestId && data?.nestsWithWorkbookOrders.includes(nest.id),
+  );
 
   const categories = useMemo(
     () => [...new Set(items.map((item) => item.category || "Unassigned"))].sort(),
@@ -533,16 +539,30 @@ export default function ProcurementPage() {
         </p>
       )}
 
-      {data?.workbookImportReady === false && (
-        <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">Consolidated workbook imports are not enabled in the database yet. Apply the workbook import migrations from supabase/migrations before using this workflow.</p>
-      )}
-
-      {data && data.workbookImportReady !== false && (
-        <QuarterlyWorkbookImport
-          onImported={() => void load(nestId)}
-        />
-      )}
-
+      <section id="workbook-import" aria-labelledby="workbook-import-title" className="space-y-3">
+        <div>
+          <h2 id="workbook-import-title" className="text-lg font-bold text-slate-950">Quarterly workbook</h2>
+          <p className="mt-1 text-sm text-slate-600">Review imported purchases or apply a saved closed-quarter workbook as historical spend and stock receipts.</p>
+        </div>
+        {data?.workbookImportReady === false ? (
+          <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+            The connected database has not exposed the workbook import schema. Ask an administrator to check the workbook migrations for this deployment.
+          </p>
+        ) : data ? (
+          <>
+            {data.newWorkbookImportReady === false && (
+              <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-950">
+                Saved imports are available. New workbook uploads require the consolidated batch schema in this database.
+              </p>
+            )}
+            <QuarterlyWorkbookImport onImported={() => void load(nestId)} />
+          </>
+        ) : loading ? (
+          <p role="status" className="text-sm text-slate-600">Loading workbook access…</p>
+        ) : (
+          <p className="text-sm text-slate-600">Workbook access could not be loaded. Use the error above to check the dashboard connection.</p>
+        )}
+      </section>
       <section className="flex flex-col gap-4 rounded-2xl border border-violet-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:p-6">
         <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-violet-100 text-xl text-violet-900">
           ⌖
@@ -563,14 +583,28 @@ export default function ProcurementPage() {
         </span>
       </section>
 
-      {(data?.importedRequisitions ?? []).length > 0 && (
-        <section className="space-y-3">
+      {data && data.workbookImportReady !== false && (
+        <section id="workbook-orders" aria-labelledby="workbook-orders-title" className="space-y-3">
           <div>
             <p className="text-xs font-bold uppercase tracking-[0.14em] text-violet-800">Quarter workbook imports</p>
-            <h2 className="mt-1 text-lg font-bold text-slate-950">Workbook orders for {data?.selectedNest.code}</h2>
+            <h2 id="workbook-orders-title" className="mt-1 text-lg font-bold text-slate-950">Workbook orders for {data?.selectedNest.code}</h2>
             <p className="mt-1 text-sm text-slate-600">Send open-quarter purchases to the nest for receipt. Apply historical spend and receipts to closed or approved workbook imports when they were purchased and received.</p>
           </div>
-          {(data?.importedRequisitions ?? []).map((requisition) => {
+          {!loading && data.importedRequisitions.length === 0 && (
+            <div className="rounded-xl border border-slate-200 bg-white p-4 text-sm text-slate-700">
+              <p>No saved workbook imports were found for {data.selectedNest.code}. Select the nest that received the import or use Quarterly workbook above to preview the original file.</p>
+              {otherNestsWithImports.length > 0 && (
+                <div className="mt-3 flex flex-wrap items-center gap-2">
+                  <span className="font-semibold">Nests with imports</span>
+                  {otherNestsWithImports.map((nest) => (
+                    <button key={nest.id} type="button" onClick={() => changeNest(nest.id)}
+                      className="rounded-lg border border-violet-200 px-3 py-1.5 font-semibold text-violet-800 hover:bg-violet-50">{nest.code}</button>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {data.importedRequisitions.map((requisition) => {
             const isSent = requisition.status === "sent_to_nest" || Boolean(requisition.purchase_request_id);
             const isReadOnly = requisition.quarterStatus !== "open";
             const canApplyHistory = ["closed", "approved"].includes(requisition.quarterStatus);
@@ -604,6 +638,10 @@ export default function ProcurementPage() {
                   <span className="text-slate-400">⌄</span>
                 </summary>
                 <div className="border-t border-slate-100 p-4 sm:p-5">
+                  {data.canViewFinance && (
+                    <Link href={{ pathname: "/finance/dashboard", query: { cycleId: requisition.cycle_id, nestId: data.selectedNest.id } }}
+                      className="mb-3 inline-flex text-sm font-semibold text-violet-800 hover:underline">Open this quarter in Finance</Link>
+                  )}
                   {summary && (
                     <dl className="mb-4 grid gap-3 text-sm sm:grid-cols-2">
                       <div className="rounded-xl bg-violet-50 p-3"><dt>Planned stock purchases</dt><dd className="mt-1 font-bold">{formatMoney(summary.stockPlanned, requestCurrency)}</dd></div>

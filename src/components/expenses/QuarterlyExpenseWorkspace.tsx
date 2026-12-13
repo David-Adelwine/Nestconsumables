@@ -19,6 +19,7 @@ type WorkbookFinance = {
 
 type WorkspaceData = {
   workbookFinance: WorkbookFinance | null;
+  workbookReportingAvailable: boolean | null;
   workbookPlannedCosts: WorkbookCost[];
   countries: Array<Row | string>;
   country: string;
@@ -51,6 +52,7 @@ type WorkspaceData = {
 
 const EMPTY_DATA: WorkspaceData = {
   workbookFinance: null,
+  workbookReportingAvailable: null,
   workbookPlannedCosts: [],
   countries: [],
   country: "",
@@ -321,11 +323,13 @@ export function QuarterlyExpenseWorkspace({
   mode = "planning",
   initialCycleId = "",
   initialCountry = "",
+  initialAnalysisNestId = "",
   workspaceOnly = false,
 }: {
   mode?: WorkspaceMode;
   initialCycleId?: string;
   initialCountry?: string;
+  initialAnalysisNestId?: string;
   workspaceOnly?: boolean;
 }) {
   const router = useRouter();
@@ -351,7 +355,7 @@ export function QuarterlyExpenseWorkspace({
     unitCost: "",
   });
   const [selectedSpendMonth, setSelectedSpendMonth] = useState("quarter");
-  const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState(mode === "analysis" ? "all" : "");
+  const [monthlyControlNestChoice, setMonthlyControlNestChoice] = useState(mode === "analysis" ? initialAnalysisNestId || "all" : "");
   const [comparisonNestIds, setComparisonNestIds] = useState<string[] | null>(null);
   const monthlySpendDetailsRef = useRef<HTMLDetailsElement>(null);
   const [monthlyControlCategoryChoice, setMonthlyControlCategoryChoice] = useState("all");
@@ -1294,14 +1298,16 @@ if (isAnalysis) {
         <FinanceSpendComparisons
             overview={monthlyAnalysis()}
             historicalBasis={useHistoricalBasis}
-            workbookAnalysis={hasWorkbookCosts && (
+            workbookAnalysis={
               <WorkbookCostAnalysis
                 costs={workbookCostsForPeriod}
+                hasQuarterCosts={hasWorkbookCosts}
+                reportingAvailable={data.workbookReportingAvailable}
                 categoryName={(cost) => (cost.allocation_id && workbookCategories.get(cost.allocation_id)) || cost.category}
                 formatAmount={(amount) => money(amount, currency)}
                 periodLabel={monthlySpendPeriodLabel}
               />
-            )}
+            }
             entries={monthlyEntries}
             categories={data.allocationBuckets.map((bucket) => ({
               id: String(bucket.allocation_id),

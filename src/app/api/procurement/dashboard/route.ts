@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { isWorkbookStockLine } from "@/lib/expenses/workbook-normalizer";
-import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
+import { canAccessFinanceDashboard, getUserContext, hasRole } from "@/lib/auth/get-user-context";
 
 type AppUser = NonNullable<Awaited<ReturnType<typeof getUserContext>>>;
 
@@ -341,7 +341,8 @@ export async function GET(request: Request) {
       .limit(12);
     const { error: batchTableError } = await admin.from("app_expense_workbook_batches").select("batch_id").limit(1);
     const missingImportSchemaCodes = ["42P01", "42703", "PGRST204", "PGRST205"];
-    const workbookImportReady = !missingImportSchemaCodes.includes(importsError?.code ?? "") && !missingImportSchemaCodes.includes(batchTableError?.code ?? "");
+    const workbookImportReady = !missingImportSchemaCodes.includes(importsError?.code ?? "");
+    const newWorkbookImportReady = workbookImportReady && !missingImportSchemaCodes.includes(batchTableError?.code ?? "");
     if (importsError && !missingImportSchemaCodes.includes(importsError.code ?? "")) throw new Error(importsError.message);
     if (batchTableError && !missingImportSchemaCodes.includes(batchTableError.code ?? "")) throw new Error(batchTableError.message);
     const imports = (importsError ? [] : importData ?? []) as ImportedRequestRow[];
@@ -424,6 +425,13 @@ export async function GET(request: Request) {
         if (!lines || lines.length < pageSize) break;
       }
     }
+    const nestsWithWorkbookOrders = new Set<string>();
+    if (workbookImportReady) {
+      const { data: workbookNests, error } = await admin.from("app_expense_workbook_imports")
+        .select("nest_id").in("nest_id", nests.map((item) => item.nest_id));
+      if (error) throw new Error(error.message);
+      for (const row of workbookNests ?? []) nestsWithWorkbookOrders.add(String(row.nest_id));
+    }
     const quarterIds = [...new Set((imports ?? []).map((row) => row.cycle_id))];
     const quarterInfo = new Map<string, { label: string; status: string }>();
     if (quarterIds.length) {
@@ -469,6 +477,9 @@ export async function GET(request: Request) {
         }),
         recentRequests: recentRequests ?? [],
         workbookImportReady,
+        newWorkbookImportReady,
+        canViewFinance: canAccessFinanceDashboard(user),
+        nestsWithWorkbookOrders: [...nestsWithWorkbookOrders],
         importedRequisitions: (imports ?? []).map((row) => ({
           ...row,
           costSummary: costSummaryByImport.get(row.import_id) ?? null,

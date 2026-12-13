@@ -1,7 +1,11 @@
 import { QuarterlyExpenseWorkspace } from "@/components/expenses/QuarterlyExpenseWorkspace";
 import { canAccessFinanceDashboard, getUserContext } from "@/lib/auth/get-user-context";
 
-export default async function FinanceDashboardPage() {
+export default async function FinanceDashboardPage({
+  searchParams,
+}: {
+  searchParams: Promise<{ cycleId?: string; nestId?: string }>;
+}) {
   const user = await getUserContext();
 
   if (
@@ -16,5 +20,8 @@ export default async function FinanceDashboardPage() {
     );
   }
 
-  return <QuarterlyExpenseWorkspace mode="analysis" />;
+  const { cycleId, nestId } = await searchParams;
+  const initialCycleId = typeof cycleId === "string" && /^[0-9a-f-]{36}$/i.test(cycleId) ? cycleId : "";
+  const initialNestId = typeof nestId === "string" && /^\d+$/.test(nestId) ? nestId : "";
+  return <QuarterlyExpenseWorkspace mode="analysis" initialCycleId={initialCycleId} initialAnalysisNestId={initialNestId} />;
 }
