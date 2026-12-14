@@ -32,6 +32,41 @@ const ENTRY_EXPENSE_TYPES = new Set([
   "non_discretionary",
 ]);
 
+const EXPENSE_EVIDENCE_BUCKET = "expense-evidence";
+const MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_EVIDENCE_TOTAL_BYTES = 4 * 1024 * 1024;
+const ALLOWED_EVIDENCE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+function uploadedFile(value: FormDataEntryValue | null): File | null {
+  return value && typeof value !== "string" && value.size > 0 ? value : null;
+}
+
+async function validateEvidencePhoto(file: File, label: string): Promise<string | null> {
+  if (file.size > MAX_EVIDENCE_FILE_BYTES) {
+    return `${label} must be 2 MB or smaller.`;
+  }
+  if (!ALLOWED_EVIDENCE_TYPES.has(file.type.toLowerCase())) {
+    return `${label} must be a JPEG, PNG, or WebP image.`;
+  }
+
+  const bytes = new Uint8Array(await file.slice(0, 12).arrayBuffer());
+  const isJpeg = bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
+  const isPng = bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47;
+  const isWebp = String.fromCharCode(...bytes.slice(0, 4)) === "RIFF" && String.fromCharCode(...bytes.slice(8, 12)) === "WEBP";
+
+  if (!isJpeg && !isPng && !isWebp) {
+    return `${label} is not a valid JPEG, PNG, or WebP image.`;
+  }
+
+  return null;
+}
+
+function evidenceExtension(contentType: string) {
+  if (contentType === "image/png") return "png";
+  if (contentType === "image/webp") return "webp";
+  return "jpg";
+}
+
 function resolveEntryExpenseType(...values: unknown[]) {
   for (const value of values) {
     const normalized = String(value ?? "").trim().toLowerCase();
@@ -494,7 +529,7 @@ export async function GET(request: Request) {
         supabase
           .from("app_expense_entries")
           .select(
-            "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note",
+            "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note, receipt_photo_path, pump_reading_photo_path",
           )
           .in("cycle_id", cycleIds)
           .order("created_at", { ascending: false }),
@@ -637,6 +672,33 @@ export async function GET(request: Request) {
       quotes = (data ?? []) as Record<string, unknown>[];
     }
 
+    const evidencePaths = [...new Set(entries.flatMap((entry) =>
+      [entry.receipt_photo_path, entry.pump_reading_photo_path]
+        .filter((path): path is string => typeof path === "string" && Boolean(path)),
+    ))];
+    const evidenceUrlByPath = new Map<string, string>();
+    if (evidencePaths.length) {
+      const admin = createAdminClient();
+      const { data: signedEvidence, error: signedEvidenceError } = await admin.storage
+        .from(EXPENSE_EVIDENCE_BUCKET)
+        .createSignedUrls(evidencePaths, 60 * 60);
+      if (signedEvidenceError) throw new Error(signedEvidenceError.message);
+      for (const signedFile of signedEvidence ?? []) {
+        if (signedFile.path && signedFile.signedUrl) {
+          evidenceUrlByPath.set(signedFile.path, signedFile.signedUrl);
+        }
+      }
+    }
+    const entriesWithEvidence = entries.map((entry) => ({
+      ...entry,
+      receipt_photo_url: typeof entry.receipt_photo_path === "string"
+        ? evidenceUrlByPath.get(entry.receipt_photo_path) ?? null
+        : null,
+      pump_reading_photo_url: typeof entry.pump_reading_photo_path === "string"
+        ? evidenceUrlByPath.get(entry.pump_reading_photo_path) ?? null
+        : null,
+    }));
+
     let planLineQuotes: Record<string, unknown>[] = [];
     const planLineIds = (planLineResult.data ?? []).map((line) =>
       String(line.plan_line_id),
@@ -738,7 +800,7 @@ export async function GET(request: Request) {
         budgetLines: budgetResult.data ?? [],
         planLines: planLineResult.data ?? [],
         planLineQuotes,
-        entries,
+        entries: entriesWithEvidence,
         historyEntries,
         historyAllocations,
         historyFuelPlans,
@@ -775,8 +837,32 @@ export async function POST(request: Request) {
       );
     }
 
-    const body = normalizeRequestBody(await request.json());
+    const contentType = request.headers.get("content-type") ?? "";
+    let expenseFormData: FormData | null = null;
+    let rawBody: unknown;
+    if (contentType.toLowerCase().includes("multipart/form-data")) {
+      expenseFormData = await request.formData();
+      rawBody = Object.fromEntries(
+        [...expenseFormData.entries()].filter(([, value]) => typeof value === "string"),
+      );
+    } else {
+      rawBody = await request.json();
+    }
+
+    const body = normalizeRequestBody(rawBody);
+    if (typeof body.quotes === "string") {
+      try {
+        body.quotes = JSON.parse(body.quotes);
+      } catch {
+        return NextResponse.json({ error: "The vendor quote data is invalid." }, { status: 400 });
+      }
+    }
+    const receiptPhoto = uploadedFile(expenseFormData?.get("receiptPhoto") ?? null);
+    const pumpReadingPhoto = uploadedFile(expenseFormData?.get("pumpReadingPhoto") ?? null);
     const action = String(body.action ?? "");
+    if (expenseFormData && action !== "add_expense") {
+      return NextResponse.json({ error: "Photo uploads are only accepted with an expense submission." }, { status: 400 });
+    }
     const supabase = await createClient();
     const now = new Date().toISOString();
 
@@ -1925,6 +2011,34 @@ export async function POST(request: Request) {
         return NextResponse.json({ error: "Choose a budget allocation belonging to this nest." }, { status: 400 });
       }
 
+      const isFuelAllocation = ["fuel_generator", "fuel_vehicle"].includes(String(allocationBucket.allocation_type));
+      if (isFuelAllocation && (!receiptPhoto || !pumpReadingPhoto)) {
+        return NextResponse.json(
+          { error: "Fuel expenses require both a receipt photo and a fuel pump reading photo." },
+          { status: 400 },
+        );
+      }
+      if (!isFuelAllocation && (receiptPhoto || pumpReadingPhoto)) {
+        return NextResponse.json(
+          { error: "Receipt and pump reading photos are accepted only for fuel expenses." },
+          { status: 400 },
+        );
+      }
+      if (receiptPhoto && pumpReadingPhoto && receiptPhoto.size + pumpReadingPhoto.size > MAX_EVIDENCE_TOTAL_BYTES) {
+        return NextResponse.json(
+          { error: "The two photos must total 4 MB or less. Choose smaller images and try again." },
+          { status: 400 },
+        );
+      }
+      if (receiptPhoto) {
+        const validationError = await validateEvidencePhoto(receiptPhoto, "Receipt photo");
+        if (validationError) return NextResponse.json({ error: validationError }, { status: 400 });
+      }
+      if (pumpReadingPhoto) {
+        const validationError = await validateEvidencePhoto(pumpReadingPhoto, "Fuel pump reading photo");
+        if (validationError) return NextResponse.json({ error: validationError }, { status: 400 });
+      }
+
       let fuelAsset: Record<string, unknown> | null = null;
       if (["fuel_vehicle", "fuel_generator"].includes(String(allocationBucket.allocation_type))) {
         const expectedAssetType = allocationBucket.allocation_type === "fuel_generator" ? "generator" : "vehicle";
@@ -1991,6 +2105,37 @@ export async function POST(request: Request) {
         );
       }
 
+      const admin = receiptPhoto || pumpReadingPhoto ? createAdminClient() : null;
+      const uploadedEvidencePaths: string[] = [];
+      const evidenceFolder = `${cycleId}/${nestId}/${crypto.randomUUID()}`;
+      const uploadEvidence = async (file: File | null, filename: string) => {
+        if (!admin || !file) return null;
+        const contentType = file.type.toLowerCase();
+        const path = `${evidenceFolder}/${filename}.${evidenceExtension(contentType)}`;
+        const { error: uploadError } = await admin.storage
+          .from(EXPENSE_EVIDENCE_BUCKET)
+          .upload(path, file, {
+            cacheControl: "3600",
+            contentType,
+            upsert: false,
+          });
+        if (uploadError) throw new Error(`Unable to store ${filename === "receipt" ? "receipt" : "pump reading"} photo: ${uploadError.message}`);
+        uploadedEvidencePaths.push(path);
+        return path;
+      };
+
+      let receiptPhotoPath: string | null = null;
+      let pumpReadingPhotoPath: string | null = null;
+      try {
+        receiptPhotoPath = await uploadEvidence(receiptPhoto, "receipt");
+        pumpReadingPhotoPath = await uploadEvidence(pumpReadingPhoto, "pump-reading");
+      } catch (uploadError) {
+        if (admin && uploadedEvidencePaths.length) {
+          await admin.storage.from(EXPENSE_EVIDENCE_BUCKET).remove(uploadedEvidencePaths);
+        }
+        throw uploadError;
+      }
+
       const { data: expense, error } = await supabase
         .from("app_expense_entries")
         .insert({
@@ -1999,6 +2144,8 @@ export async function POST(request: Request) {
           allocation_id: allocationId,
           fuel_asset_id: fuelAsset ? fuelAsset.asset_id : null,
           expense_date: expenseDate,
+          receipt_photo_path: receiptPhotoPath,
+          pump_reading_photo_path: pumpReadingPhotoPath,
           item_id: itemId,
           vendor_id: vendorId,
           item_code_snapshot: itemResult.data.item_code,
@@ -2040,11 +2187,16 @@ export async function POST(request: Request) {
           created_by: user.userId,
         })
         .select(
-          "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, team, gl_code, category, expense_type, summary_group, description, unit_measure, quantity, unit_cost, blanket_po, comment, created_by, created_at",
+          "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, team, gl_code, category, expense_type, summary_group, description, unit_measure, quantity, unit_cost, blanket_po, comment, created_by, created_at, receipt_photo_path, pump_reading_photo_path",
         )
         .single();
 
-      if (error) throw new Error(error.message);
+      if (error) {
+        if (admin && uploadedEvidencePaths.length) {
+          await admin.storage.from(EXPENSE_EVIDENCE_BUCKET).remove(uploadedEvidencePaths);
+        }
+        throw new Error(error.message);
+      }
 
       const quoteInputs = Array.isArray(body.quotes)
         ? (body.quotes as Array<Record<string, unknown>>)

@@ -209,6 +209,31 @@ function Field({
   );
 }
 
+function EvidenceLinks({ entry }: { entry: Row }) {
+  const links = [
+    ["Receipt", entry.receipt_photo_url],
+    ["Pump reading", entry.pump_reading_photo_url],
+  ].filter(([, url]) => typeof url === "string" && Boolean(url)) as Array<[string, string]>;
+
+  if (!links.length) return <span className="text-slate-400">—</span>;
+
+  return (
+    <div className="flex min-w-32 flex-col items-start gap-1">
+      {links.map(([label, url]) => (
+        <a
+          key={label}
+          href={url}
+          target="_blank"
+          rel="noreferrer"
+          className="text-xs font-semibold text-violet-700 underline decoration-violet-300 underline-offset-2 hover:text-violet-950"
+        >
+          View {label.toLowerCase()}
+        </a>
+      ))}
+    </div>
+  );
+}
+
 const inputClass =
   "min-h-11 w-full rounded-xl border border-slate-300 bg-white px-3.5 py-2.5 text-sm text-slate-900 shadow-sm outline-none transition placeholder:text-slate-400 hover:border-slate-400 focus:border-violet-500 focus:ring-4 focus:ring-violet-500/15";
 
@@ -513,15 +538,39 @@ export function QuarterlyExpenseWorkspace({
     if (!options?.quiet) setSuccessMessage("");
 
     try {
-      const response = await fetch("/api/expenses/quarterly", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
+      const submitFiles = action === "add_expense";
+      let requestBody: BodyInit;
+      if (submitFiles) {
+        const formData = new FormData();
+        for (const [key, value] of Object.entries({
           action,
           country,
           cycleId: cycleId || selectedCycle?.cycle_id || null,
           ...values,
-        }),
+        })) {
+          if (value === null || value === undefined) continue;
+          if (typeof File !== "undefined" && value instanceof File) {
+            if (value.size > 0) formData.append(key, value);
+          } else if (typeof value === "string") {
+            formData.append(key, value);
+          } else {
+            formData.append(key, JSON.stringify(value));
+          }
+        }
+        requestBody = formData;
+      } else {
+        requestBody = JSON.stringify({
+          action,
+          country,
+          cycleId: cycleId || selectedCycle?.cycle_id || null,
+          ...values,
+        });
+      }
+
+      const response = await fetch("/api/expenses/quarterly", {
+        method: "POST",
+        ...(submitFiles ? {} : { headers: { "Content-Type": "application/json" } }),
+        body: requestBody,
       });
 
       const body = await response.json();
@@ -896,6 +945,18 @@ export function QuarterlyExpenseWorkspace({
       ? Number(expenseDraft.amount)
       : previewQuantity * previewUnitCost;
   const previewBucket = data.allocationBuckets.find((bucket) => String(bucket.allocation_id) === expenseDraft.allocationId);
+  const expenseFuelAssetType = previewBucket?.allocation_type === "fuel_generator"
+    ? "generator"
+    : previewBucket?.allocation_type === "fuel_vehicle"
+      ? "vehicle"
+      : null;
+  const availableExpenseFuelAssets = expenseFuelAssetType
+    ? data.fuelAssets.filter((asset) =>
+        asset.is_active !== false &&
+        asset.asset_type === expenseFuelAssetType &&
+        (asset.nest_id == null || String(asset.nest_id) === expenseDraft.nestId),
+      )
+    : [];
   const previewMonth = expenseDraft.expenseDate.slice(0, 7);
   const previewAllocated = numberValue(data.monthlyAllocations.find((row) => String(row.allocation_id) === expenseDraft.allocationId && String(row.month_start).slice(0, 7) === previewMonth)?.allocated_amount);
   const previewCommitted = expenseDraft.allocationId
@@ -2110,6 +2171,7 @@ return (
                               <Th>What it was spent on</Th>
                               <Th>Vendor</Th>
                               <Th>Amount</Th>
+                              <Th>Evidence</Th>
                             </tr>
                           </thead>
                           <tbody>
@@ -2120,6 +2182,7 @@ return (
                                 <Td>{text(entry.description || entry.item_name_snapshot || entry.item_code_snapshot, "Expense details not entered")}</Td>
                                 <Td>{text(entry.vendor_name_snapshot, "—")}</Td>
                                 <Td className="font-semibold text-slate-900">{money(entry.actual_amount ?? entry.amount ?? entry.total_cost, currency)}</Td>
+                                <Td><EvidenceLinks entry={entry} /></Td>
                               </tr>
                             ))}
                           </tbody>
@@ -2552,6 +2615,8 @@ return (
                     blanket_po: values.get("blanket_po"),
                     comment: values.get("comment"),
                     quotes: quoteDrafts,
+                    receiptPhoto: values.get("receipt_photo"),
+                    pumpReadingPhoto: values.get("pump_reading_photo"),
                   };
                 },
                 "Expense submitted for review.",
@@ -2611,14 +2676,49 @@ return (
               </Field>
 
               {previewBucket && ["fuel_generator", "fuel_vehicle"].includes(String(previewBucket.allocation_type)) && (
-                <Field label={previewBucket.allocation_type === "fuel_generator" ? "Genset" : "Vehicle"}>
+                <Field
+                  label={previewBucket.allocation_type === "fuel_generator" ? "Genset" : "Specific vehicle"}
+                  hint={previewBucket.allocation_type === "fuel_vehicle" ? "Choose the registered vehicle from this list; vehicle details cannot be typed in." : "Choose the registered generator for this fuel purchase."}
+                >
                   <select className={selectClass} name="fuel_asset_id" value={expenseDraft.fuelAssetId} required onChange={(event) => setExpenseDraft((current) => ({ ...current, fuelAssetId: event.target.value }))}>
-                    <option value="">Select fuel asset</option>
-                    {data.fuelAssets.filter((asset) => asset.is_active !== false && asset.asset_type === (previewBucket.allocation_type === "fuel_generator" ? "generator" : "vehicle") && (asset.nest_id == null || String(asset.nest_id) === expenseDraft.nestId)).map((asset, index) => (
+                    <option value="">{previewBucket.allocation_type === "fuel_generator" ? "Select the genset" : "Select the specific vehicle"}</option>
+                    {!availableExpenseFuelAssets.length && <option value="" disabled>No registered {expenseFuelAssetType === "vehicle" ? "vehicles" : "generators"} available for this nest</option>}
+                    {availableExpenseFuelAssets.map((asset, index) => (
                       <option key={`fuel-asset-expense-${asset.asset_id}-${index}`} value={asset.asset_id}>{asset.identifier}{asset.model ? ` · ${asset.model}` : ""}</option>
                     ))}
                   </select>
                 </Field>
+              )}
+
+              {previewBucket && ["fuel_generator", "fuel_vehicle"].includes(String(previewBucket.allocation_type)) && (
+                <>
+                  <Field
+                    label="Fuel purchase receipt photo"
+                    hint={`Required for ${previewBucket.allocation_type === "fuel_generator" ? "genset" : "vehicle"} fuel. JPEG, PNG, or WebP; maximum 2 MB.`}
+                  >
+                    <input
+                      className={inputClass}
+                      type="file"
+                      name="receipt_photo"
+                      accept="image/jpeg,image/png,image/webp"
+                      capture="environment"
+                      required
+                    />
+                  </Field>
+                  <Field
+                    label="Fuel pump reading photo"
+                    hint="Photograph the pump display for this purchase. JPEG, PNG, or WebP; maximum 2 MB."
+                  >
+                    <input
+                      className={inputClass}
+                      type="file"
+                      name="pump_reading_photo"
+                      accept="image/jpeg,image/png,image/webp"
+                      capture="environment"
+                      required
+                    />
+                  </Field>
+                </>
               )}
 
               <Field
@@ -2885,6 +2985,7 @@ return (
                     <Th>Vendor</Th>
                     <Th>GL / Category</Th>
                     <Th>Amount</Th>
+                    <Th>Evidence</Th>
                     <Th>Status</Th>
                     <Th>Review</Th>
                   </tr>
@@ -2925,6 +3026,7 @@ return (
                           currency,
                         )}
                       </Td>
+                      <Td><EvidenceLinks entry={entry} /></Td>
                       <Td>
                         <StatusPill status={entry.status} />
                       </Td>
