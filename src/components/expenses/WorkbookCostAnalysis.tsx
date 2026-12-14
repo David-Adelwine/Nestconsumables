@@ -62,20 +62,38 @@ export function WorkbookCostAnalysis({
             </ResponsiveContainer>
           </div>
           {rows.length > chartRows.length && <p className="text-xs text-slate-600">Chart shows the 12 largest categories. The table includes all categories.</p>}
-          <details className="mt-3 border-t border-slate-200 pt-3">
-            <summary className="cursor-pointer text-sm font-semibold text-violet-800">View exact costs by category</summary>
-            <div className="mt-2 overflow-x-auto">
-              <table className="w-full min-w-[440px] text-sm">
-                <thead className="text-slate-600"><tr>
-                  <th scope="col" className="py-2 text-left font-medium">Category</th>
-                  {costSeries.map(({ key, label }) => <th key={key} scope="col" className="py-2 pl-3 text-right font-medium">{label}</th>)}
-                </tr></thead>
-                <tbody>{rows.map((row) => (
-                  <tr key={row.category} className="border-t border-slate-100">
-                    <th scope="row" className="py-2 pr-2 text-left font-medium">{row.category}</th>
-                    {costSeries.map(({ key }) => <td key={key} className="py-2 pl-3 text-right tabular-nums">{displayAmount(row[key])}</td>)}
+          <details className="group mt-4 rounded-xl border border-violet-200 bg-white">
+            <summary className="flex min-h-12 cursor-pointer list-none items-center justify-between gap-4 rounded-xl bg-violet-50 px-4 py-3 text-sm font-bold text-violet-950 marker:hidden hover:bg-violet-100 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-700 group-open:rounded-b-none [&::-webkit-details-marker]:hidden">
+              View exact costs by category
+              <span aria-hidden="true" className="mr-1 size-2 shrink-0 rotate-45 border-r-2 border-b-2 border-violet-800 group-open:rotate-225" />
+            </summary>
+            <div role="region" aria-label="Exact workbook costs by category" tabIndex={0} className="overflow-x-auto rounded-b-xl border-t border-violet-200 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-violet-700">
+              <table className="w-full min-w-[34rem] text-sm text-slate-950">
+                <thead className="border-b border-slate-300 bg-slate-100 text-slate-800">
+                  <tr>
+                    <th scope="col" className="px-4 py-3 text-left font-semibold">Category</th>
+                    {costSeries.map(({ key, label }) => (
+                      <th key={key} scope="col" className="whitespace-nowrap px-4 py-3 text-right font-semibold">{label}</th>
+                    ))}
                   </tr>
-                ))}</tbody>
+                </thead>
+                <tbody className="divide-y divide-slate-200">
+                  {rows.map((row) => (
+                    <tr key={row.category} className="bg-white even:bg-slate-50 hover:bg-violet-50">
+                      <th scope="row" className="px-4 py-3 text-left font-semibold wrap-anywhere">{row.category}</th>
+                      {costSeries.map(({ key }) => (
+                        <td key={key} className="whitespace-nowrap px-4 py-3 text-right font-semibold tabular-nums">
+                          {row[key] === null ? (
+                            <span className="text-slate-600">
+                              <span aria-hidden="true">—</span>
+                              <span className="sr-only">No amount recorded</span>
+                            </span>
+                          ) : formatAmount(row[key])}
+                        </td>
+                      ))}
+                    </tr>
+                  ))}
+                </tbody>
               </table>
             </div>
           </details>
