@@ -41,6 +41,16 @@ function uploadedFile(value: FormDataEntryValue | null): File | null {
   return value && typeof value !== "string" && value.size > 0 ? value : null;
 }
 
+function isMissingEvidenceColumnsError(error: { code?: string; message?: string } | null | undefined) {
+  if (!error) return false;
+  const message = String(error.message ?? "");
+  const mentionsEvidenceColumn = /receipt_photo_path|pump_reading_photo_path/i.test(message);
+  return mentionsEvidenceColumn && (
+    error.code === "42703" || error.code === "PGRST204" ||
+    /(does not exist|could not find|not found|schema cache)/i.test(message)
+  );
+}
+
 async function validateEvidencePhoto(file: File, label: string): Promise<string | null> {
   if (file.size > MAX_EVIDENCE_FILE_BYTES) {
     return `${label} must be 2 MB or smaller.`;
@@ -523,6 +533,7 @@ export async function GET(request: Request) {
     let historyEntries: Record<string, unknown>[] = [];
     let historyAllocations: Record<string, unknown>[] = [];
     let historyFuelPlans: Record<string, unknown>[] = [];
+    let evidenceStorageReady = true;
 
     if (cycleIds.length) {
       const [entriesResult, allocationsResult, fuelResult] = await Promise.all([
@@ -547,11 +558,28 @@ export async function GET(request: Request) {
           .in("cycle_id", cycleIds),
       ]);
 
-      if (entriesResult.error) throw new Error(entriesResult.error.message);
+      let entryRows: Record<string, unknown>[] | null =
+        (entriesResult.data ?? null) as Record<string, unknown>[] | null;
+      if (entriesResult.error) {
+        if (!isMissingEvidenceColumnsError(entriesResult.error)) {
+          throw new Error(entriesResult.error.message);
+        }
+
+        evidenceStorageReady = false;
+        const legacyEntriesResult = await supabase
+          .from("app_expense_entries")
+          .select(
+            "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note",
+          )
+          .in("cycle_id", cycleIds)
+          .order("created_at", { ascending: false });
+        if (legacyEntriesResult.error) throw new Error(legacyEntriesResult.error.message);
+        entryRows = (legacyEntriesResult.data ?? null) as Record<string, unknown>[] | null;
+      }
       if (allocationsResult.error) throw new Error(allocationsResult.error.message);
       if (fuelResult.error) throw new Error(fuelResult.error.message);
 
-      historyEntries = (entriesResult.data ?? []) as Record<string, unknown>[];
+      historyEntries = (entryRows ?? []) as Record<string, unknown>[];
       historyAllocations = (allocationsResult.data ?? []) as Record<string, unknown>[];
       historyFuelPlans = (fuelResult.data ?? []) as Record<string, unknown>[];
     }
@@ -677,7 +705,7 @@ export async function GET(request: Request) {
         .filter((path): path is string => typeof path === "string" && Boolean(path)),
     ))];
     const evidenceUrlByPath = new Map<string, string>();
-    if (evidencePaths.length) {
+    if (evidenceStorageReady && evidencePaths.length) {
       const admin = createAdminClient();
       const { data: signedEvidence, error: signedEvidenceError } = await admin.storage
         .from(EXPENSE_EVIDENCE_BUCKET)
@@ -801,6 +829,7 @@ export async function GET(request: Request) {
         planLines: planLineResult.data ?? [],
         planLineQuotes,
         entries: entriesWithEvidence,
+        evidenceStorageReady,
         historyEntries,
         historyAllocations,
         historyFuelPlans,
@@ -2144,8 +2173,10 @@ export async function POST(request: Request) {
           allocation_id: allocationId,
           fuel_asset_id: fuelAsset ? fuelAsset.asset_id : null,
           expense_date: expenseDate,
-          receipt_photo_path: receiptPhotoPath,
-          pump_reading_photo_path: pumpReadingPhotoPath,
+          ...(isFuelAllocation ? {
+            receipt_photo_path: receiptPhotoPath,
+            pump_reading_photo_path: pumpReadingPhotoPath,
+          } : {}),
           item_id: itemId,
           vendor_id: vendorId,
           item_code_snapshot: itemResult.data.item_code,
@@ -2187,13 +2218,19 @@ export async function POST(request: Request) {
           created_by: user.userId,
         })
         .select(
-          "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, team, gl_code, category, expense_type, summary_group, description, unit_measure, quantity, unit_cost, blanket_po, comment, created_by, created_at, receipt_photo_path, pump_reading_photo_path",
+          "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, team, gl_code, category, expense_type, summary_group, description, unit_measure, quantity, unit_cost, blanket_po, comment, created_by, created_at",
         )
         .single();
 
       if (error) {
         if (admin && uploadedEvidencePaths.length) {
           await admin.storage.from(EXPENSE_EVIDENCE_BUCKET).remove(uploadedEvidencePaths);
+        }
+        if (isFuelAllocation && isMissingEvidenceColumnsError(error)) {
+          return NextResponse.json(
+            { error: "Fuel photo evidence cannot be saved until migration 202612140001_generator_fuel_evidence.sql is run in the Supabase database." },
+            { status: 503 },
+          );
         }
         throw new Error(error.message);
       }

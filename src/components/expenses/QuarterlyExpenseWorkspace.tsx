@@ -44,6 +44,7 @@ type WorkspaceData = {
   fuelAssets: Row[];
   quotes: Row[];
   countryComparison: Row[];
+  evidenceStorageReady?: boolean;
   permissions: {
     canManageCountry?: boolean;
     canRecordNestIds?: string[];
@@ -77,6 +78,7 @@ const EMPTY_DATA: WorkspaceData = {
   fuelAssets: [],
   quotes: [],
   countryComparison: [],
+  evidenceStorageReady: true,
   permissions: {},
 };
 
@@ -230,6 +232,14 @@ function EvidenceLinks({ entry }: { entry: Row }) {
           View {label.toLowerCase()}
         </a>
       ))}
+    </div>
+  );
+}
+
+function EvidenceMigrationNotice() {
+  return (
+    <div role="status" className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm leading-6 text-amber-950">
+      Expense data loaded, but fuel photo uploads are unavailable until the Supabase migration <strong>202612140001_generator_fuel_evidence.sql</strong> is applied. An administrator can run it in the Supabase SQL Editor.
     </div>
   );
 }
@@ -530,6 +540,17 @@ export function QuarterlyExpenseWorkspace({
       !["open", "in_review"].includes(String(selectedCycle?.status))
     ) {
       setErrorMessage("Expense reviews are available while work is open.");
+      return null;
+    }
+    if (
+      action === "add_expense" &&
+      data.evidenceStorageReady === false &&
+      data.allocationBuckets.some((bucket) =>
+        String(bucket.allocation_id) === String(values.allocationId ?? values.allocation_id) &&
+        ["fuel_generator", "fuel_vehicle"].includes(String(bucket.allocation_type)),
+      )
+    ) {
+      setErrorMessage("Fuel photo evidence is not ready in the database yet. Ask an administrator to run migration 202612140001_generator_fuel_evidence.sql, then refresh this page.");
       return null;
     }
 
@@ -1591,6 +1612,8 @@ return (
         </div>
       </div>
     </div>
+
+    {data.evidenceStorageReady === false && <EvidenceMigrationNotice />}
 
     {selectedCycle && selectedCycle.status !== "open" && (
       <div className="mb-5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-900">
