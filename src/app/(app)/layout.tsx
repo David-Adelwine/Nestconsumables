@@ -3,6 +3,7 @@ import { redirect } from "next/navigation";
 import { AppShell } from "@/components/layout/AppShell";
 import { getUserContext } from "@/lib/auth/get-user-context";
 import { createClient } from "@/lib/supabase/server";
+import { getAccessibleDashboardHrefs } from "@/lib/auth/dashboard-navigation";
 
 export default async function AppLayout({
   children,
@@ -22,5 +23,9 @@ export default async function AppLayout({
     redirect("/request-access");
   }
 
-  return <AppShell>{children}</AppShell>;
+  return (
+    <AppShell accessibleHrefs={getAccessibleDashboardHrefs(user)}>
+      {children}
+    </AppShell>
+  );
 }

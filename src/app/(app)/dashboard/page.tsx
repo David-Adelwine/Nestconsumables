@@ -1,6 +1,11 @@
 import Link from "next/link";
+import { redirect } from "next/navigation";
 import { createClient } from "@/lib/supabase/server";
 import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
+import {
+  getAccessibleDashboardHrefs,
+  getDefaultDashboardHref,
+} from "@/lib/auth/dashboard-navigation";
 
 type DashboardPageProps = {
   searchParams: Promise<{
@@ -14,6 +19,12 @@ const dashboards = [
     description: "Review procurement costs and planned spend.",
     href: "/finance/dashboard",
     code: "FIN",
+  },
+  {
+    title: "Expense planning",
+    description: "Manage quarterly plans and record nest expenses.",
+    href: "/expenses/dashboard",
+    code: "EXP",
   },
   {
     title: "Nest Lead",
@@ -47,7 +58,15 @@ export default async function DashboardPage({
   searchParams,
 }: DashboardPageProps) {
   const user = await getUserContext();
+  if (!user?.hasApplicationAccess) redirect("/request-access");
+
   const isAdmin = hasRole(user, "it_admin");
+  const accessibleHrefs = getAccessibleDashboardHrefs(user);
+
+  if (!isAdmin) {
+    const defaultHref = getDefaultDashboardHref(user);
+    redirect(defaultHref ?? "/request-access");
+  }
 
   let countries: string[] = [];
   let countryLoadError = "";
@@ -89,13 +108,15 @@ export default async function DashboardPage({
     ? countryNames[selectedCountry] ?? selectedCountry
     : "";
 
-  const dashboardLinks = dashboards.map((dashboard) => ({
-    ...dashboard,
-    href:
-      isAdmin && selectedCountry
-        ? `${dashboard.href}?country=${encodeURIComponent(selectedCountry)}`
-        : dashboard.href,
-  }));
+  const dashboardLinks = dashboards
+    .filter((dashboard) => accessibleHrefs.includes(dashboard.href))
+    .map((dashboard) => ({
+      ...dashboard,
+      href:
+        isAdmin && selectedCountry
+          ? `${dashboard.href}?country=${encodeURIComponent(selectedCountry)}`
+          : dashboard.href,
+    }));
 
   return (
     <main className="mx-auto w-full max-w-7xl px-4 py-6 sm:px-6 lg:px-8">

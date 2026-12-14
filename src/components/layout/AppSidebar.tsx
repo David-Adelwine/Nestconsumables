@@ -127,7 +127,11 @@ function NavigationIcon({ name }: { name: NavigationIconName }) {
   );
 }
 
-export function AppSidebar() {
+export function AppSidebar({
+  accessibleHrefs,
+}: {
+  accessibleHrefs: string[];
+}) {
   const pathname = usePathname();
   const [isCollapsed, setIsCollapsed] = useState(false);
 
@@ -204,47 +208,49 @@ export function AppSidebar() {
         aria-label="Main navigation"
         className="flex flex-col gap-1.5"
       >
-        {navigationItems.map((item) => {
-          const isActive =
-            pathname === item.href ||
-            (item.href !== "/dashboard" &&
-              pathname.startsWith(`${item.href}/`));
+        {navigationItems
+          .filter((item) => accessibleHrefs.includes(item.href))
+          .map((item) => {
+            const isActive =
+              pathname === item.href ||
+              (item.href !== "/dashboard" &&
+                pathname.startsWith(`${item.href}/`));
 
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              aria-label={item.label}
-              aria-current={isActive ? "page" : undefined}
-              title={isCollapsed ? item.label : undefined}
-              className={`group relative flex min-h-11 items-center rounded-xl text-sm font-semibold transition ${
-                isCollapsed ? "justify-center px-2" : "gap-3 px-3"
-              } ${
-                isActive
-                  ? "bg-violet-50 text-violet-900 ring-1 ring-inset ring-violet-200/80"
-                  : "text-slate-600 hover:bg-slate-50 hover:text-slate-950"
-              }`}
-            >
-              {isActive && (
-                <span className="absolute bottom-2 left-0 top-2 w-1 rounded-r-full bg-violet-700" />
-              )}
-
-              <span
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
+            return (
+              <Link
+                key={item.href}
+                href={item.href}
+                aria-label={item.label}
+                aria-current={isActive ? "page" : undefined}
+                title={isCollapsed ? item.label : undefined}
+                className={`group relative flex min-h-11 items-center rounded-xl text-sm font-semibold transition ${
+                  isCollapsed ? "justify-center px-2" : "gap-3 px-3"
+                } ${
                   isActive
-                    ? "bg-violet-100 text-violet-800"
-                    : "text-slate-500 group-hover:bg-white group-hover:text-violet-800"
+                    ? "bg-violet-50 text-violet-900 ring-1 ring-inset ring-violet-200/80"
+                    : "text-slate-600 hover:bg-slate-50 hover:text-slate-950"
                 }`}
               >
-                <NavigationIcon name={item.icon} />
-              </span>
+                {isActive && (
+                  <span className="absolute bottom-2 left-0 top-2 w-1 rounded-r-full bg-violet-700" />
+                )}
 
-              {!isCollapsed && (
-                <span className="truncate">{item.label}</span>
-              )}
-            </Link>
-          );
-        })}
+                <span
+                  className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition ${
+                    isActive
+                      ? "bg-violet-100 text-violet-800"
+                      : "text-slate-500 group-hover:bg-white group-hover:text-violet-800"
+                  }`}
+                >
+                  <NavigationIcon name={item.icon} />
+                </span>
+
+                {!isCollapsed && (
+                  <span className="truncate">{item.label}</span>
+                )}
+              </Link>
+            );
+          })}
       </nav>
 
       <div className="mt-auto pt-6">

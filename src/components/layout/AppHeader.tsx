@@ -7,9 +7,12 @@ import { createClient } from "@/lib/supabase/client";
 const pageTitles: Record<string, string> = {
   "/dashboard": "Choose a dashboard",
   "/finance/dashboard": "Finance",
+  "/expenses/dashboard": "Expense planning",
   "/lead/dashboard": "Nest Lead",
   "/procurement": "Procurement",
+  "/procurement/automatic-requisitions": "Automatic requisitions",
   "/quartermaster/dashboard": "Quartermaster",
+  "/quartermaster/requisitions": "Nest requisitions",
 };
 
 export function AppHeader() {
