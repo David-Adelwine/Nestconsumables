@@ -1,5 +1,6 @@
 "use client";
 
+import { FuelApprovalQueue } from "@/components/expenses/FuelApprovalQueue";
 import Link from "next/link";
 import { useEffect, useMemo, useState } from "react";
 
@@ -405,6 +406,8 @@ export default function NestLeadDashboardPage() {
             Get Lead Insight
           </span>
         </section>
+
+        {assignedNest && !loading && <FuelApprovalQueue key={assignedNest.id} nestId={assignedNest.id} />}
 
         <section
           aria-label="Nest inventory summary"

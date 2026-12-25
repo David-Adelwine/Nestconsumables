@@ -1,6 +1,8 @@
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+import { EXPENSE_EVIDENCE_BUCKET, signExpenseEvidence } from "@/lib/expenses/evidence";
+import { awaitsNestLead, countsTowardSpend } from "@/lib/expenses/expense-status";
 import type { WorkbookCost } from "@/lib/expenses/workbook-costs";
 import { isWorkbookStockLine } from "@/lib/expenses/workbook-normalizer";
 import { canAccessFinanceDashboard, getUserContext, hasRole } from "@/lib/auth/get-user-context";
@@ -32,7 +34,6 @@ const ENTRY_EXPENSE_TYPES = new Set([
   "non_discretionary",
 ]);
 
-const EXPENSE_EVIDENCE_BUCKET = "expense-evidence";
 const MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_EVIDENCE_TOTAL_BYTES = 4 * 1024 * 1024;
 const ALLOWED_EVIDENCE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
@@ -452,7 +453,7 @@ export async function GET(request: Request) {
         }),
         readAnalysisPages((from, to) => supabase
           .from("app_expense_entries")
-          .select("expense_id, nest_id, allocation_id, expense_date, created_at, actual_amount, amount, status, summary_group, category, expense_type, gl_code")
+          .select("expense_id, nest_id, allocation_id, expense_date, created_at, actual_amount, amount, status, fuel_asset_id, summary_group, category, expense_type, gl_code")
           .eq("cycle_id", selectedCycle.cycle_id)
           .in("nest_id", nestIds)
           .order("expense_id")
@@ -522,7 +523,7 @@ export async function GET(request: Request) {
         };
       });
       return NextResponse.json({
-        ...scope, entries, allocationBuckets, monthlyAllocations, allocations,
+        ...scope, entries: entries.filter(countsTowardSpend), allocationBuckets, monthlyAllocations, allocations,
         workbookFinance: workbookReport.data, workbookPlannedCosts,
         workbookReportingAvailable: workbookReport.error === null,
       }, { headers });
@@ -704,19 +705,7 @@ export async function GET(request: Request) {
       [entry.receipt_photo_path, entry.pump_reading_photo_path]
         .filter((path): path is string => typeof path === "string" && Boolean(path)),
     ))];
-    const evidenceUrlByPath = new Map<string, string>();
-    if (evidenceStorageReady && evidencePaths.length) {
-      const admin = createAdminClient();
-      const { data: signedEvidence, error: signedEvidenceError } = await admin.storage
-        .from(EXPENSE_EVIDENCE_BUCKET)
-        .createSignedUrls(evidencePaths, 60 * 60);
-      if (signedEvidenceError) throw new Error(signedEvidenceError.message);
-      for (const signedFile of signedEvidence ?? []) {
-        if (signedFile.path && signedFile.signedUrl) {
-          evidenceUrlByPath.set(signedFile.path, signedFile.signedUrl);
-        }
-      }
-    }
+    const evidenceUrlByPath = await signExpenseEvidence(evidencePaths);
     const entriesWithEvidence = entries.map((entry) => ({
       ...entry,
       receipt_photo_url: typeof entry.receipt_photo_path === "string"
@@ -767,7 +756,7 @@ export async function GET(request: Request) {
               .in("cycle_id", comparisonIds),
             supabase
               .from("app_expense_entries")
-              .select("cycle_id, amount, actual_amount, status")
+              .select("cycle_id, amount, actual_amount, status, fuel_asset_id, category")
               .in("cycle_id", comparisonIds),
           ]);
 
@@ -786,7 +775,7 @@ export async function GET(request: Request) {
           const committed = (comparisonEntryResult.data ?? [])
             .filter(
               (item) =>
-                item.cycle_id === row.cycle_id && item.status !== "rejected",
+                item.cycle_id === row.cycle_id && item.status !== "rejected" && !awaitsNestLead(item),
             )
             .reduce((sum, item) => {
               const value = Number(item.actual_amount ?? item.amount ?? 0);
@@ -1550,6 +1539,9 @@ export async function POST(request: Request) {
         .update(updates)
         .eq("cycle_id", cycleId);
 
+      if (error?.code === "PT409") {
+        return NextResponse.json({ error: error.message }, { status: 409 });
+      }
       if (error) throw new Error(error.message);
       return NextResponse.json({ cycleId, status: nextStatus });
     }
@@ -2134,6 +2126,15 @@ export async function POST(request: Request) {
         );
       }
 
+      if (!isFuelAllocation && [body.category, itemResult.data.category].some(
+        (value) => String(value ?? "").trim().toLowerCase() === "fuel",
+      )) {
+        return NextResponse.json(
+          { error: "Choose the generator or vehicle fuel allocation for this item." },
+          { status: 400 },
+        );
+      }
+
       const admin = receiptPhoto || pumpReadingPhoto ? createAdminClient() : null;
       const uploadedEvidencePaths: string[] = [];
       const evidenceFolder = `${cycleId}/${nestId}/${crypto.randomUUID()}`;
@@ -2174,6 +2175,7 @@ export async function POST(request: Request) {
           fuel_asset_id: fuelAsset ? fuelAsset.asset_id : null,
           expense_date: expenseDate,
           ...(isFuelAllocation ? {
+            fuel_lead_review: true,
             receipt_photo_path: receiptPhotoPath,
             pump_reading_photo_path: pumpReadingPhotoPath,
           } : {}),
@@ -2183,8 +2185,8 @@ export async function POST(request: Request) {
           item_name_snapshot: itemResult.data.item_name,
           vendor_name_snapshot: vendorResult.data.vendor_name,
           amount,
-          actual_amount: status === "actual" ? amount : null,
-          status,
+          actual_amount: !isFuelAllocation && status === "actual" ? amount : null,
+          status: isFuelAllocation ? "in_review" : status,
           department:
             String(body.department ?? "").trim() ||
             itemResult.data.department ||
@@ -2232,6 +2234,13 @@ export async function POST(request: Request) {
             { status: 503 },
           );
         }
+        if (isFuelAllocation && /fuel_lead_review/i.test(error.message) &&
+          ["42703", "PGRST204"].includes(error.code)) {
+          return NextResponse.json(
+            { error: "Fuel approval requires migration 202612250001_nest_lead_fuel_approval.sql." },
+            { status: 503 },
+          );
+        }
         throw new Error(error.message);
       }
 
@@ -2251,7 +2260,11 @@ export async function POST(request: Request) {
           .ilike("country", cycle.country)
           .eq("is_active", true);
 
-        if (quoteVendorError) throw new Error(quoteVendorError.message);
+        if (quoteVendorError) {
+          if (!isFuelAllocation) throw new Error(quoteVendorError.message);
+          console.error("Could not load vendors for fuel submission quotes.", quoteVendorError);
+          return NextResponse.json({ expense, awaitsNestLead: true, quoteWarning: true }, { status: 201 });
+        }
 
         const vendorNames = new Map(
           (quoteVendors ?? []).map((row) => [row.vendor_id, row.vendor_name]),
@@ -2299,11 +2312,15 @@ export async function POST(request: Request) {
             .upsert(quoteRows, {
               onConflict: "expense_id,vendor_name_snapshot",
             });
-          if (quoteError) throw new Error(quoteError.message);
+          if (quoteError) {
+            if (!isFuelAllocation) throw new Error(quoteError.message);
+            console.error("Could not save fuel submission quotes.", quoteError);
+            return NextResponse.json({ expense, awaitsNestLead: true, quoteWarning: true }, { status: 201 });
+          }
         }
       }
 
-      return NextResponse.json({ expense }, { status: 201 });
+      return NextResponse.json({ expense, awaitsNestLead: isFuelAllocation }, { status: 201 });
     }
 
     if (action === "review_expense") {
@@ -2325,7 +2342,7 @@ export async function POST(request: Request) {
 
       const { data: current, error: currentError } = await supabase
         .from("app_expense_entries")
-        .select("expense_id, created_by, amount, actual_amount, status, nest_id, allocation_id, expense_date")
+        .select("expense_id, created_by, amount, actual_amount, status, nest_id, allocation_id, expense_date, fuel_asset_id, category")
         .eq("expense_id", expenseId)
         .eq("cycle_id", cycleId)
         .maybeSingle();
@@ -2335,6 +2352,12 @@ export async function POST(request: Request) {
         return NextResponse.json(
           { error: "Expense line not found." },
           { status: 404 },
+        );
+      }
+      if (awaitsNestLead(current)) {
+        return NextResponse.json(
+          { error: "The assigned nest lead must review this fuel submission from the Nest Lead dashboard." },
+          { status: 403 },
         );
       }
       if (current.created_by === user.userId) {
@@ -2382,7 +2405,7 @@ export async function POST(request: Request) {
             .maybeSingle(),
           supabase
             .from("app_expense_entries")
-            .select("expense_id, amount, actual_amount, status, allocation_id, expense_date")
+            .select("expense_id, amount, actual_amount, status, allocation_id, expense_date, fuel_asset_id, category")
             .eq("cycle_id", cycleId)
             .eq("nest_id", nestId),
         ]);
@@ -2395,7 +2418,7 @@ export async function POST(request: Request) {
         let allocated = Number(allocationResult.data?.allocation_amount ?? 0);
         let otherExpenses = (entriesResult.data ?? [])
           .filter((entry) => entry.expense_id !== expenseId &&
-            !["rejected", "cancelled"].includes(String(entry.status)))
+            countsTowardSpend(entry))
           .reduce((sum, entry) => sum + Number(entry.actual_amount ?? entry.amount ?? 0), 0);
         if (current.allocation_id && thisMonth) {
           const [monthlyResult, bucketEntriesResult] = await Promise.all([
@@ -2405,7 +2428,7 @@ export async function POST(request: Request) {
               .eq("month_start", `${thisMonth}-01`)
               .maybeSingle(),
             supabase.from("app_expense_entries")
-              .select("expense_id, amount, actual_amount, status")
+              .select("expense_id, amount, actual_amount, status, fuel_asset_id, category")
               .eq("cycle_id", cycleId)
               .eq("nest_id", nestId)
               .eq("allocation_id", current.allocation_id)
@@ -2416,7 +2439,7 @@ export async function POST(request: Request) {
           allocated = Number(monthlyResult.data?.allocated_amount ?? 0);
           otherExpenses = (bucketEntriesResult.data ?? [])
             .filter((entry) => entry.expense_id !== expenseId &&
-              !["rejected", "cancelled"].includes(String(entry.status)))
+              countsTowardSpend(entry))
             .reduce((sum, entry) => sum + Number(entry.actual_amount ?? entry.amount ?? 0), 0);
         }
         const remainingBeforeThisExpense = allocated - otherExpenses;

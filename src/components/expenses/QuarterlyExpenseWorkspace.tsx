@@ -1,5 +1,6 @@
 "use client";
 
+import { awaitsNestLead, countsTowardSpend, isFuelExpense } from "@/lib/expenses/expense-status";
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -657,7 +658,8 @@ export function QuarterlyExpenseWorkspace({
             });
           }
           if (action === "save_plan_line") setPlanLineDraft(null);
-          setSuccessMessage(success);
+          setSuccessMessage(result.awaitsNestLead ? "Fuel submitted to the assigned nest lead for approval." : success);
+          if (result.quoteWarning) setErrorMessage("The submission was saved, but its vendor quotes could not be saved.");
         }
       }
     };
@@ -687,18 +689,22 @@ export function QuarterlyExpenseWorkspace({
     entry.basis !== "committed" && (entry.basis !== "historical" || useHistoricalBasis)
     && (workbookSpendKind === "all" || workbookSpendKind === entry.kind),
   );
+  const allocationNames = new Map(data.allocationBuckets.map((bucket) => [String(bucket.allocation_id), bucket.allocation_name]));
   const monthlyEntries = cycleEntries.flatMap((entry) => {
     if (isAnalysis && (workbookSpendKind !== "all" || (useHistoricalBasis && historicalNestIds.has(String(entry.nest_id))))) return [];
     const day = String(entry.expense_date ?? entry.created_at ?? "").slice(0, 10);
     const month = day.slice(0, 7);
-    if (!quarterMonthKeys.has(month) || ["rejected", "cancelled"].includes(String(entry.status))) return [];
+    if (!quarterMonthKeys.has(month) || !countsTowardSpend(entry)) return [];
 
+    const allocationId = String(entry.allocation_id ?? "");
+    const category = (isFuelExpense(entry) && allocationNames.get(allocationId)) ||
+      entry.summary_group || entry.category || entry.expense_type || entry.gl_code;
     return [{
       month,
       day,
-      allocationId: String(entry.allocation_id ?? ""),
+      allocationId,
       nestId: String(entry.nest_id ?? ""),
-      category: text(entry.summary_group || entry.category || entry.expense_type || entry.gl_code, "Unassigned"),
+      category: text(category, "Unassigned"),
       amount: numberValue(entry.actual_amount ?? entry.amount ?? entry.total_cost),
     }];
   });
@@ -816,9 +822,7 @@ export function QuarterlyExpenseWorkspace({
     );
 
     const spent = cycleEntries
-      .filter(
-        (entry) => !["rejected", "cancelled"].includes(String(entry.status)),
-      )
+      .filter(countsTowardSpend)
       .reduce(
         (sum, entry) =>
           sum +
@@ -839,7 +843,7 @@ export function QuarterlyExpenseWorkspace({
     const groups = new Map<string, number>();
 
     for (const entry of cycleEntries) {
-      if (["rejected", "cancelled"].includes(String(entry.status))) continue;
+      if (!countsTowardSpend(entry)) continue;
 
       const group = text(
         entry.summary_group || entry.category || entry.gl_code,
@@ -883,10 +887,7 @@ export function QuarterlyExpenseWorkspace({
             lineGroup && entryGroup && lineGroup === entryGroup,
           );
         })
-        .filter(
-          (entry) =>
-            !["rejected", "cancelled"].includes(String(entry.status)),
-        )
+        .filter(countsTowardSpend)
         .reduce(
           (sum, entry) =>
             sum +
@@ -910,7 +911,7 @@ export function QuarterlyExpenseWorkspace({
     const rows = new Map<string, { category: string; total: number; entries: Row[] }>();
 
     for (const entry of cycleEntries) {
-      if (["rejected", "cancelled"].includes(String(entry.status))) continue;
+      if (!countsTowardSpend(entry)) continue;
       const bucket = data.allocationBuckets.find(
         (item) => String(item.allocation_id) === String(entry.allocation_id),
       );
@@ -949,7 +950,7 @@ export function QuarterlyExpenseWorkspace({
       .filter(
         (entry) =>
           String(entry.nest_id) === String(nestId) &&
-          !["rejected", "cancelled"].includes(String(entry.status)),
+          countsTowardSpend(entry),
       )
       .reduce(
         (sum, entry) =>
@@ -981,7 +982,7 @@ export function QuarterlyExpenseWorkspace({
   const previewMonth = expenseDraft.expenseDate.slice(0, 7);
   const previewAllocated = numberValue(data.monthlyAllocations.find((row) => String(row.allocation_id) === expenseDraft.allocationId && String(row.month_start).slice(0, 7) === previewMonth)?.allocated_amount);
   const previewCommitted = expenseDraft.allocationId
-    ? cycleEntries.filter((entry) => String(entry.allocation_id) === expenseDraft.allocationId && String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) === previewMonth && !["rejected", "cancelled"].includes(String(entry.status))).reduce((sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount), 0)
+    ? cycleEntries.filter((entry) => String(entry.allocation_id) === expenseDraft.allocationId && String(entry.expense_date ?? entry.created_at ?? "").slice(0, 7) === previewMonth && countsTowardSpend(entry)).reduce((sum, entry) => sum + numberValue(entry.actual_amount ?? entry.amount), 0)
     : 0;
   const previewRemaining = previewAllocated - previewCommitted;
   const previewAfterRequest = previewRemaining - numberValue(previewAmount);
@@ -1190,7 +1191,7 @@ function monthlyAnalysis() {
             <div className="rounded-xl border border-amber-200 bg-amber-50/60 p-4">
               <p className="text-xs font-bold uppercase tracking-wide text-amber-800">{activeSpendPeriod === "quarter" ? "Quarter expenses" : "Monthly expenses"}</p>
               <p className="mt-2 text-xl font-bold tracking-tight text-amber-950">{money(monthlyNestSpent, currency)}</p>
-              <p className="mt-1 text-xs text-amber-800">{isAnalysis ? "Spend for the selected source and period" : "Includes recorded entries and entries awaiting review"}</p>
+              <p className="mt-1 text-xs text-amber-800">{isAnalysis ? "Spend for the selected source and period" : "Includes recorded entries and non-fuel entries awaiting review"}</p>
             </div>
             <div className={cx(
               "rounded-xl border p-4",
@@ -2322,7 +2323,9 @@ return (
                             )}
                           </Td>
                           <Td>
-                            <StatusPill status={entry.status} />
+                            {awaitsNestLead(entry) ? (
+                              <span className="text-xs font-semibold text-amber-800">Awaiting nest lead</span>
+                            ) : <StatusPill status={entry.status} />}
                           </Td>
                         </tr>
                       ))}
@@ -2977,12 +2980,12 @@ return (
                   </p>
                   <p className="mt-1 text-xs leading-5 text-violet-800">
                     {expenseDraft.nestId && expenseDraft.expenseDate
-                      ? `For ${quarterMonths.find((month) => month.value.slice(0, 7) === previewMonth)?.label ?? "this month"}: ${money(previewAllocated, currency)} allocated, ${money(previewCommitted, currency)} committed, ${money(previewRemaining, currency)} remaining. This request: ${money(previewAmount, currency)}; balance after submission: ${money(previewAfterRequest, currency)}.`
+                      ? `For ${quarterMonths.find((month) => month.value.slice(0, 7) === previewMonth)?.label ?? "this month"}: ${money(previewAllocated, currency)} allocated, ${money(previewCommitted, currency)} committed, ${money(previewRemaining, currency)} remaining. This request: ${money(previewAmount, currency)}; ${expenseFuelAssetType ? "balance after approval" : "balance after submission"}: ${money(previewAfterRequest, currency)}.`
                       : "Select a nest, budget category, and actual expense date to see the matching monthly balance."}
                   </p>
                 </div>
                 <button className={buttonPrimary} disabled={saving}>
-                  {saving ? "Submitting…" : "Submit for review"}
+                  {saving ? "Submitting…" : expenseFuelAssetType ? "Send to nest lead" : "Submit for review"}
                 </button>
               </div>
             </form>
@@ -2993,7 +2996,7 @@ return (
           <SectionHeading
             eyebrow="Quarter ledger"
             title="Recorded activities"
-            description="Finance and country managers can review entries and record actual amounts."
+            description="Assigned nest leads review fuel from their dashboard. Finance and country managers review other entries."
           />
 
           {cycleEntries.length ? (
@@ -3051,10 +3054,12 @@ return (
                       </Td>
                       <Td><EvidenceLinks entry={entry} /></Td>
                       <Td>
-                        <StatusPill status={entry.status} />
+                        {awaitsNestLead(entry) ? (
+                          <span className="text-xs font-semibold text-amber-800">Awaiting nest lead</span>
+                        ) : <StatusPill status={entry.status} />}
                       </Td>
                       <Td>
-                        {canManage &&
+                        {canManage && !awaitsNestLead(entry) &&
                         ["open", "in_review"].includes(String(selectedCycle?.status)) &&
                         ["planned", "in_review"].includes(String(entry.status)) ? (
                           <div className="flex min-w-52 flex-col gap-2">
@@ -3129,6 +3134,7 @@ return (
                               : entry.status === "rejected"
                                 ? "Returned"
                                 : "No action"}
+                            {entry.review_note && <span className="mt-1 block max-w-xs font-normal">{text(entry.review_note)}</span>}
                           </span>
                         )}
                       </Td>
