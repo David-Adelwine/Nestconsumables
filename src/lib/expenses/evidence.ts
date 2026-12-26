@@ -16,3 +16,8 @@ export async function signExpenseEvidence(paths: string[]) {
   }
   return urls;
 }
+
+export function isMissingReceiptColumn(error: { code?: string; message?: string } | null) {
+  return Boolean(error && ["42703", "PGRST204"].includes(error.code ?? "") &&
+    /receipt_number|receipt_file_sha256|receipt_total/i.test(error.message ?? ""));
+}

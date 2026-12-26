@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useState } from "react";
+import { ExpenseEvidenceReview } from "./ExpenseEvidenceReview";
 
 type FuelSubmission = {
   expenseId: string;
@@ -10,6 +11,8 @@ type FuelSubmission = {
   expenseDate: string;
   description: string | null;
   vendor: string | null;
+  receiptNumber: string | null;
+  receiptTotal: number | string | null;
   amount: number | string;
   asset: string | null;
   ownSubmission: boolean;
@@ -84,7 +87,7 @@ export function FuelApprovalQueue({ nestId }: { nestId: string }) {
   return (
     <section aria-labelledby="fuel-approval-title" className="mt-5 rounded-2xl border border-violet-200 bg-white p-5 shadow-sm sm:p-6">
       <h2 id="fuel-approval-title" className="text-lg font-bold text-slate-950">Fuel approvals</h2>
-      <p className="mt-1 text-sm text-slate-600">Review the receipt and pump reading before posting fuel spend for this nest.</p>
+      <p className="mt-1 text-sm text-slate-600">Compare the scanned receipt number and total with the receipt photo, then review the pump reading.</p>
       {message && <p role="status" className="mt-3 text-sm font-semibold text-emerald-800">{message}</p>}
       {(loadError || reviewError) && <p role="alert" className="mt-3 text-sm font-semibold text-red-800">{loadError || reviewError}</p>}
       {!queue && !loadError && <p role="status" className="mt-3 text-sm text-slate-600">Loading fuel approvals…</p>}
@@ -100,10 +103,15 @@ export function FuelApprovalQueue({ nestId }: { nestId: string }) {
                 <p className="mt-1 text-sm text-slate-600">
                   {[entry.expenseDate, entry.quarter, entry.asset, entry.vendor].filter(Boolean).join(" · ")}
                 </p>
-                <div className="mt-2 flex flex-wrap gap-3 text-sm">
-                  {entry.receiptUrl && <a href={entry.receiptUrl} target="_blank" rel="noreferrer" className="font-semibold text-violet-800 underline">Receipt photo</a>}
-                  {entry.pumpUrl && <a href={entry.pumpUrl} target="_blank" rel="noreferrer" className="font-semibold text-violet-800 underline">Pump reading photo</a>}
-                  {(!entry.receiptUrl || !entry.pumpUrl) && <span className="text-amber-800">Some photo evidence is unavailable.</span>}
+                <div className="mt-2">
+                  {entry.receiptUrl || entry.pumpUrl || entry.receiptNumber ? (
+                    <ExpenseEvidenceReview
+                      receiptNumber={entry.receiptNumber}
+                      receiptTotal={entry.receiptTotal == null ? null : `${entry.currency} ${Number(entry.receiptTotal).toFixed(2)}`}
+                      receiptUrl={entry.receiptUrl}
+                      pumpUrl={entry.pumpUrl}
+                    />
+                  ) : <p className="text-xs text-amber-800">Receipt number and photos unavailable.</p>}
                 </div>
               </div>
               {entry.ownSubmission ? (

@@ -4,6 +4,7 @@ import { awaitsNestLead, countsTowardSpend, isFuelExpense } from "@/lib/expenses
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
+import { EvidencePhoto, ExpenseEvidenceReview } from "./ExpenseEvidenceReview";
 import { MonthlySpendChart } from "./MonthlySpendChart";
 import { FinanceSpendComparisons } from "./FinanceSpendComparisons";
 import { WorkbookCostAnalysis } from "./WorkbookCostAnalysis";
@@ -212,28 +213,65 @@ function Field({
   );
 }
 
-function EvidenceLinks({ entry }: { entry: Row }) {
-  const links = [
-    ["Receipt", entry.receipt_photo_url],
-    ["Pump reading", entry.pump_reading_photo_url],
-  ].filter(([, url]) => typeof url === "string" && Boolean(url)) as Array<[string, string]>;
+function FuelReceiptFields() {
+  const [receiptPreview, setReceiptPreview] = useState<string | null>(null);
+  const [pumpPreview, setPumpPreview] = useState<string | null>(null);
 
-  if (!links.length) return <span className="text-slate-400">—</span>;
+  useEffect(() => () => {
+    if (receiptPreview) URL.revokeObjectURL(receiptPreview);
+  }, [receiptPreview]);
+  useEffect(() => () => {
+    if (pumpPreview) URL.revokeObjectURL(pumpPreview);
+  }, [pumpPreview]);
 
   return (
-    <div className="flex min-w-32 flex-col items-start gap-1">
-      {links.map(([label, url]) => (
-        <a
-          key={label}
-          href={url}
-          target="_blank"
-          rel="noreferrer"
-          className="text-xs font-semibold text-violet-700 underline decoration-violet-300 underline-offset-2 hover:text-violet-950"
-        >
-          View {label.toLowerCase()}
-        </a>
-      ))}
-    </div>
+    <>
+      <div>
+        <Field label="Fuel receipt photo" hint="Include the full receipt. The app reads the receipt number and final total when you submit. JPEG, PNG, or WebP, up to 2 MB.">
+          <input
+            className={inputClass}
+            type="file"
+            name="receipt_photo"
+            accept="image/jpeg,image/png,image/webp"
+            capture="environment"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              setReceiptPreview(file ? URL.createObjectURL(file) : null);
+            }}
+            required
+          />
+        </Field>
+        {receiptPreview && <div className="mt-2"><EvidencePhoto label="Receipt photo preview" url={receiptPreview} /></div>}
+      </div>
+      <div>
+        <Field label="Fuel pump reading photo" hint="Show the pump display. JPEG, PNG, or WebP, up to 2 MB.">
+          <input
+            className={inputClass}
+            type="file"
+            name="pump_reading_photo"
+            accept="image/jpeg,image/png,image/webp"
+            capture="environment"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              setPumpPreview(file ? URL.createObjectURL(file) : null);
+            }}
+            required
+          />
+        </Field>
+        {pumpPreview && <div className="mt-2"><EvidencePhoto label="Pump reading photo preview" url={pumpPreview} /></div>}
+      </div>
+    </>
+  );
+}
+
+function ExpenseEvidence({ entry, currency }: { entry: Row; currency: string }) {
+  return (
+    <ExpenseEvidenceReview
+      receiptNumber={entry.receipt_number}
+      receiptTotal={entry.receipt_total == null ? null : money(entry.receipt_total, currency)}
+      receiptUrl={entry.receipt_photo_url}
+      pumpUrl={entry.pump_reading_photo_url}
+    />
   );
 }
 
@@ -2206,7 +2244,7 @@ return (
                                 <Td>{text(entry.description || entry.item_name_snapshot || entry.item_code_snapshot, "Expense details not entered")}</Td>
                                 <Td>{text(entry.vendor_name_snapshot, "—")}</Td>
                                 <Td className="font-semibold text-slate-900">{money(entry.actual_amount ?? entry.amount ?? entry.total_cost, currency)}</Td>
-                                <Td><EvidenceLinks entry={entry} /></Td>
+                                <Td><ExpenseEvidence entry={entry} currency={currency} /></Td>
                               </tr>
                             ))}
                           </tbody>
@@ -2716,36 +2754,7 @@ return (
                 </Field>
               )}
 
-              {previewBucket && ["fuel_generator", "fuel_vehicle"].includes(String(previewBucket.allocation_type)) && (
-                <>
-                  <Field
-                    label="Fuel purchase receipt photo"
-                    hint={`Required for ${previewBucket.allocation_type === "fuel_generator" ? "genset" : "vehicle"} fuel. JPEG, PNG, or WebP; maximum 2 MB.`}
-                  >
-                    <input
-                      className={inputClass}
-                      type="file"
-                      name="receipt_photo"
-                      accept="image/jpeg,image/png,image/webp"
-                      capture="environment"
-                      required
-                    />
-                  </Field>
-                  <Field
-                    label="Fuel pump reading photo"
-                    hint="Photograph the pump display for this purchase. JPEG, PNG, or WebP; maximum 2 MB."
-                  >
-                    <input
-                      className={inputClass}
-                      type="file"
-                      name="pump_reading_photo"
-                      accept="image/jpeg,image/png,image/webp"
-                      capture="environment"
-                      required
-                    />
-                  </Field>
-                </>
-              )}
+              {expenseFuelAssetType && <FuelReceiptFields />}
 
               <Field
                 label="Catalog item"
@@ -2985,7 +2994,7 @@ return (
                   </p>
                 </div>
                 <button className={buttonPrimary} disabled={saving}>
-                  {saving ? "Submitting…" : expenseFuelAssetType ? "Send to nest lead" : "Submit for review"}
+                  {saving ? (expenseFuelAssetType ? "Scanning and submitting…" : "Submitting…") : expenseFuelAssetType ? "Send to nest lead" : "Submit for review"}
                 </button>
               </div>
             </form>
@@ -3052,7 +3061,7 @@ return (
                           currency,
                         )}
                       </Td>
-                      <Td><EvidenceLinks entry={entry} /></Td>
+                      <Td><ExpenseEvidence entry={entry} currency={currency} /></Td>
                       <Td>
                         {awaitsNestLead(entry) ? (
                           <span className="text-xs font-semibold text-amber-800">Awaiting nest lead</span>

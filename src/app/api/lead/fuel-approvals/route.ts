@@ -1,7 +1,24 @@
 import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
-import { signExpenseEvidence } from "@/lib/expenses/evidence";
+import { isMissingReceiptColumn, signExpenseEvidence } from "@/lib/expenses/evidence";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
+
+type PendingFuelExpense = {
+  expense_id: string;
+  cycle_id: string;
+  nest_id: number;
+  expense_date: string;
+  description: string | null;
+  item_name_snapshot: string | null;
+  vendor_name_snapshot: string | null;
+  amount: number | string;
+  fuel_asset_id: string | null;
+  created_by: string | null;
+  receipt_photo_path: string | null;
+  pump_reading_photo_path: string | null;
+  receipt_number?: string | null;
+  receipt_total?: number | string | null;
+};
 
 const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 
@@ -16,14 +33,21 @@ export async function GET(request: Request) {
     }
 
     const admin = createAdminClient();
-    const { data: entries, error } = await admin
+    const columns = "expense_id, cycle_id, nest_id, expense_date, description, item_name_snapshot, vendor_name_snapshot, amount, fuel_asset_id, created_by, receipt_photo_path, pump_reading_photo_path";
+    const readQueue = (selection: string) => admin
       .from("app_expense_entries")
-      .select("expense_id, cycle_id, nest_id, expense_date, description, item_name_snapshot, vendor_name_snapshot, amount, fuel_asset_id, created_by, receipt_photo_path, pump_reading_photo_path")
+      .select(selection)
       .eq("nest_id", nestId)
       .eq("fuel_lead_review", true)
       .eq("status", "in_review")
       .order("created_at")
-      .order("expense_id");
+      .order("expense_id")
+      .overrideTypes<PendingFuelExpense[], { merge: false }>();
+
+    let result = await readQueue(columns + ", receipt_number, receipt_total");
+    if (isMissingReceiptColumn(result.error)) result = await readQueue(columns + ", receipt_number");
+    if (isMissingReceiptColumn(result.error)) result = await readQueue(columns);
+    const { data: entries, error } = result;
     if (error) {
       if (error.code === "42703" && /fuel_lead_review/i.test(error.message)) {
         return Response.json({ error: "Fuel approvals will be available after the Supabase migration is applied." }, { status: 503 });
@@ -57,6 +81,8 @@ export async function GET(request: Request) {
         expenseDate: entry.expense_date,
         description: entry.description || entry.item_name_snapshot,
         vendor: entry.vendor_name_snapshot,
+        receiptNumber: entry.receipt_number ?? null,
+        receiptTotal: entry.receipt_total ?? null,
         amount: entry.amount,
         asset: assetById.get(entry.fuel_asset_id) ?? null,
         ownSubmission: entry.created_by === user.userId,

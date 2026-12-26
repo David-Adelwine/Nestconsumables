@@ -1,8 +1,10 @@
+import { createHash } from "node:crypto";
 import { NextResponse } from "next/server";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
-import { EXPENSE_EVIDENCE_BUCKET, signExpenseEvidence } from "@/lib/expenses/evidence";
+import { EXPENSE_EVIDENCE_BUCKET, isMissingReceiptColumn, signExpenseEvidence } from "@/lib/expenses/evidence";
 import { awaitsNestLead, countsTowardSpend } from "@/lib/expenses/expense-status";
+import { scanFuelReceipt } from "@/lib/expenses/scan-fuel-receipt";
 import type { WorkbookCost } from "@/lib/expenses/workbook-costs";
 import { isWorkbookStockLine } from "@/lib/expenses/workbook-normalizer";
 import { canAccessFinanceDashboard, getUserContext, hasRole } from "@/lib/auth/get-user-context";
@@ -37,6 +39,17 @@ const ENTRY_EXPENSE_TYPES = new Set([
 const MAX_EVIDENCE_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_EVIDENCE_TOTAL_BYTES = 4 * 1024 * 1024;
 const ALLOWED_EVIDENCE_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+const DUPLICATE_RECEIPT_NUMBER = "This receipt number is already on a fuel expense for the selected vendor.";
+const CONFLICTING_RECEIPT_TOTAL = "This vendor’s receipt number has already been used with a different total. Check the receipt photo and selected vendor.";
+const DUPLICATE_RECEIPT_PHOTO = "This receipt photo is already on a fuel expense. Choose the photo for this purchase.";
+
+function receiptValidationUnavailable() {
+  return NextResponse.json(
+    { error: "Fuel receipt scanning requires Supabase migrations 202612260001 and 202612260002." },
+    { status: 503 },
+  );
+}
 
 function uploadedFile(value: FormDataEntryValue | null): File | null {
   return value && typeof value !== "string" && value.size > 0 ? value : null;
@@ -537,14 +550,16 @@ export async function GET(request: Request) {
     let evidenceStorageReady = true;
 
     if (cycleIds.length) {
+      const entryColumns = "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note";
+      const evidenceColumns = ", receipt_photo_path, pump_reading_photo_path";
+      const readEntries = (columns: string) => supabase
+        .from("app_expense_entries")
+        .select(columns)
+        .in("cycle_id", cycleIds)
+        .order("created_at", { ascending: false });
+
       const [entriesResult, allocationsResult, fuelResult] = await Promise.all([
-        supabase
-          .from("app_expense_entries")
-          .select(
-            "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note, receipt_photo_path, pump_reading_photo_path",
-          )
-          .in("cycle_id", cycleIds)
-          .order("created_at", { ascending: false }),
+        readEntries(entryColumns + evidenceColumns + ", receipt_number, receipt_total"),
 
         supabase
           .from("app_expense_nest_allocations")
@@ -559,28 +574,22 @@ export async function GET(request: Request) {
           .in("cycle_id", cycleIds),
       ]);
 
-      let entryRows: Record<string, unknown>[] | null =
-        (entriesResult.data ?? null) as Record<string, unknown>[] | null;
-      if (entriesResult.error) {
-        if (!isMissingEvidenceColumnsError(entriesResult.error)) {
-          throw new Error(entriesResult.error.message);
-        }
-
-        evidenceStorageReady = false;
-        const legacyEntriesResult = await supabase
-          .from("app_expense_entries")
-          .select(
-            "expense_id, cycle_id, nest_id, allocation_id, fuel_asset_id, expense_date, item_code_snapshot, item_name_snapshot, vendor_name_snapshot, amount, actual_amount, status, department, gl_code, category, expense_type, description, unit_measure, quantity, unit_cost, comment, summary_group, team, blanket_po, created_by, created_at, review_note",
-          )
-          .in("cycle_id", cycleIds)
-          .order("created_at", { ascending: false });
-        if (legacyEntriesResult.error) throw new Error(legacyEntriesResult.error.message);
-        entryRows = (legacyEntriesResult.data ?? null) as Record<string, unknown>[] | null;
+      let entriesRead = entriesResult;
+      if (isMissingReceiptColumn(entriesRead.error)) {
+        entriesRead = await readEntries(entryColumns + evidenceColumns + ", receipt_number");
       }
+      if (isMissingReceiptColumn(entriesRead.error)) {
+        entriesRead = await readEntries(entryColumns + evidenceColumns);
+      }
+      if (isMissingEvidenceColumnsError(entriesRead.error)) {
+        evidenceStorageReady = false;
+        entriesRead = await readEntries(entryColumns);
+      }
+      if (entriesRead.error) throw new Error(entriesRead.error.message);
       if (allocationsResult.error) throw new Error(allocationsResult.error.message);
       if (fuelResult.error) throw new Error(fuelResult.error.message);
 
-      historyEntries = (entryRows ?? []) as Record<string, unknown>[];
+      historyEntries = (entriesRead.data ?? []) as unknown as Record<string, unknown>[];
       historyAllocations = (allocationsResult.data ?? []) as Record<string, unknown>[];
       historyFuelPlans = (fuelResult.data ?? []) as Record<string, unknown>[];
     }
@@ -2135,9 +2144,65 @@ export async function POST(request: Request) {
         );
       }
 
-      const admin = receiptPhoto || pumpReadingPhoto ? createAdminClient() : null;
+      const admin = isFuelAllocation ? createAdminClient() : null;
+      let receiptDetails: { receipt_number: string; receipt_total: number; receipt_file_sha256: string } | null = null;
+      if (admin && receiptPhoto) {
+        const photoBytes = Buffer.from(await receiptPhoto.arrayBuffer());
+        const receiptHash = createHash("sha256").update(photoBytes).digest("hex");
+        const activeExpenses = () => admin.from("app_expense_entries")
+          .select("receipt_total")
+          .in("status", ["planned", "in_review", "approved", "actual"])
+          .limit(1);
+        const matchingFile = await activeExpenses().eq("receipt_file_sha256", receiptHash);
+        if (isMissingReceiptColumn(matchingFile.error)) return receiptValidationUnavailable();
+        if (matchingFile.error) throw new Error(matchingFile.error.message);
+        if (matchingFile.data?.length) {
+          return NextResponse.json({ error: DUPLICATE_RECEIPT_PHOTO }, { status: 409 });
+        }
+
+        let scan;
+        try {
+          scan = await scanFuelReceipt(photoBytes, cycle.currency_code);
+        } catch (error) {
+          console.error("Could not scan the fuel receipt.", error);
+          return NextResponse.json(
+            { error: "The receipt scanner is temporarily unavailable. Try again shortly." },
+            { status: 503 },
+          );
+        }
+        if (!scan.ok) return NextResponse.json({ error: scan.error }, { status: 422 });
+
+        const matchingNumber = await activeExpenses()
+          .eq("vendor_id", vendorId)
+          .eq("receipt_number_key", scan.receiptNumberKey)
+          .maybeSingle();
+        if (isMissingReceiptColumn(matchingNumber.error)) return receiptValidationUnavailable();
+        if (matchingNumber.error) throw new Error(matchingNumber.error.message);
+        if (matchingNumber.data) {
+          const previousTotal = matchingNumber.data.receipt_total;
+          const conflict = previousTotal != null && Math.round(Number(previousTotal) * 100) !== scan.totalCents;
+          return NextResponse.json({ error: conflict ? CONFLICTING_RECEIPT_TOTAL : DUPLICATE_RECEIPT_NUMBER }, { status: 409 });
+        }
+
+        if (Math.round(amount * 100) !== scan.totalCents) {
+          return NextResponse.json({
+            error: `The scan read ${cycle.currency_code} ${(scan.totalCents / 100).toFixed(2)} as the receipt total. Correct the expense amount or retake the photo if the scan is wrong.`,
+          }, { status: 422 });
+        }
+        receiptDetails = {
+          receipt_number: scan.receiptNumber,
+          receipt_total: scan.totalCents / 100,
+          receipt_file_sha256: receiptHash,
+        };
+      }
+
+      const cleanupEvidence = async (paths: string[]) => {
+        if (!admin || !paths.length) return;
+        const { error } = await admin.storage.from(EXPENSE_EVIDENCE_BUCKET).remove(paths);
+        if (error) console.error("Could not remove evidence for an unsaved fuel expense.", error);
+      };
       const uploadedEvidencePaths: string[] = [];
-      const evidenceFolder = `${cycleId}/${nestId}/${crypto.randomUUID()}`;
+      const evidenceFolder = `${cycle.cycle_id}/${nestId}/${crypto.randomUUID()}`;
       const uploadEvidence = async (file: File | null, filename: string) => {
         if (!admin || !file) return null;
         const contentType = file.type.toLowerCase();
@@ -2160,13 +2225,13 @@ export async function POST(request: Request) {
         receiptPhotoPath = await uploadEvidence(receiptPhoto, "receipt");
         pumpReadingPhotoPath = await uploadEvidence(pumpReadingPhoto, "pump-reading");
       } catch (uploadError) {
-        if (admin && uploadedEvidencePaths.length) {
-          await admin.storage.from(EXPENSE_EVIDENCE_BUCKET).remove(uploadedEvidencePaths);
-        }
+        await cleanupEvidence(uploadedEvidencePaths);
         throw uploadError;
       }
 
-      const { data: expense, error } = await supabase
+      // The fuel insert uses the service role only after the caller’s scope,
+      // catalog choices and receipt have all been validated above.
+      const { data: expense, error } = await (admin ?? supabase)
         .from("app_expense_entries")
         .insert({
           cycle_id: cycleId,
@@ -2176,6 +2241,7 @@ export async function POST(request: Request) {
           expense_date: expenseDate,
           ...(isFuelAllocation ? {
             fuel_lead_review: true,
+            ...receiptDetails,
             receipt_photo_path: receiptPhotoPath,
             pump_reading_photo_path: pumpReadingPhotoPath,
           } : {}),
@@ -2225,8 +2291,15 @@ export async function POST(request: Request) {
         .single();
 
       if (error) {
-        if (admin && uploadedEvidencePaths.length) {
-          await admin.storage.from(EXPENSE_EVIDENCE_BUCKET).remove(uploadedEvidencePaths);
+        await cleanupEvidence(uploadedEvidencePaths);
+        if (isMissingReceiptColumn(error)) return receiptValidationUnavailable();
+        if (error.code === "23505") {
+          if (error.message.includes("app_fuel_receipt_vendor_number_uidx")) {
+            return NextResponse.json({ error: DUPLICATE_RECEIPT_NUMBER }, { status: 409 });
+          }
+          if (error.message.includes("app_fuel_receipt_file_uidx")) {
+            return NextResponse.json({ error: DUPLICATE_RECEIPT_PHOTO }, { status: 409 });
+          }
         }
         if (isFuelAllocation && isMissingEvidenceColumnsError(error)) {
           return NextResponse.json(
