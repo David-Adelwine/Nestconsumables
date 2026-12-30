@@ -24,7 +24,10 @@ export default async function AppLayout({
   }
 
   return (
-    <AppShell accessibleHrefs={getAccessibleDashboardHrefs(user)}>
+    <AppShell
+      accessibleHrefs={getAccessibleDashboardHrefs(user)}
+      account={{ fullName: user.fullName, email: user.email }}
+    >
       {children}
     </AppShell>
   );
