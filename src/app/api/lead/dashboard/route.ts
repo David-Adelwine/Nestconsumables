@@ -1,4 +1,5 @@
 import { NextResponse } from "next/server";
+import type { LeadInventoryItem, LeadInventoryMovement } from "@/lib/lead/inventory";
 import { createClient } from "@/lib/supabase/server";
 import {
   getUserContext,
@@ -6,6 +7,7 @@ import {
   type AppTeam,
 } from "@/lib/auth/get-user-context";
 
+type Supabase = Awaited<ReturnType<typeof createClient>>;
 type AppUser = NonNullable<Awaited<ReturnType<typeof getUserContext>>>;
 
 type NestRow = {
@@ -15,6 +17,17 @@ type NestRow = {
   country: string | null;
 };
 
+type StockRow = {
+  item_id: string;
+  quantity: number | string;
+  minimum_quantity?: number | string | null;
+  storage_location?: string | null;
+  unit: string | null;
+  updated_at: string | null;
+};
+
+const inventoryBatchSize = 125;
+const itemIdPattern = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const allTeams: AppTeam[] = ["flight", "fulfilment", "facilities"];
 
 function addNestRows(
@@ -108,6 +121,108 @@ async function getAccessibleNests(
   );
 }
 
+function visibleCatalog(supabase: Supabase, nest: NestRow, teams: AppTeam[]) {
+  return supabase
+    .from("app_items")
+    .select("item_id, item_code, product_name, team, subcategory, unit, default_minimum")
+    .eq("country", nest.country)
+    .eq("is_active", true)
+    .in("team", teams);
+}
+
+async function readInventory(supabase: Supabase, nest: NestRow, teams: AppTeam[]) {
+  const items: LeadInventoryItem[] = [];
+  const stockColumns = ["item_id", "quantity", "unit", "updated_at"];
+  let optionalColumns = ["minimum_quantity", "storage_location"];
+
+  for (let offset = 0; ; offset += inventoryBatchSize) {
+    const catalog = await visibleCatalog(supabase, nest, teams)
+      .order("product_name")
+      .order("item_id")
+      .range(offset, offset + inventoryBatchSize - 1);
+    if (catalog.error) throw new Error(catalog.error.message);
+    if (!catalog.data.length) break;
+
+    const ids = catalog.data.map((item) => item.item_id);
+    const readBalances = () => supabase
+      .from("app_stock_balances")
+      .select([...stockColumns, ...optionalColumns].join(", "))
+      .eq("nest_id", nest.nest_id)
+      .in("item_id", ids)
+      .overrideTypes<StockRow[], { merge: false }>();
+
+    let balances = await readBalances();
+    while (balances.error && ["42703", "PGRST204"].includes(balances.error.code)) {
+      const message = balances.error.message;
+      const missingColumn = optionalColumns.find((column) => message.includes(column));
+      if (!missingColumn) break;
+      optionalColumns = optionalColumns.filter((column) => column !== missingColumn);
+      balances = await readBalances();
+    }
+    if (balances.error) throw new Error(balances.error.message);
+
+    const stockByItem = new Map(balances.data.map((stock) => [stock.item_id, stock]));
+    for (const item of catalog.data) {
+      const stock = stockByItem.get(item.item_id);
+      const catalogUnitMatches = !stock?.unit || stock.unit.trim().toLowerCase() === item.unit?.trim().toLowerCase();
+      const minimum = stock?.minimum_quantity ?? (catalogUnitMatches ? item.default_minimum : null);
+      items.push({
+        id: item.item_id,
+        code: item.item_code ?? "",
+        name: item.product_name,
+        team: item.team,
+        category: item.subcategory,
+        uom: stock?.unit ?? item.unit,
+        stockQuantity: stock ? Number(stock.quantity) : null,
+        stockUnit: stock?.unit ?? null,
+        stockUpdatedAt: stock?.updated_at ?? null,
+        minimumQuantity: minimum == null ? null : Number(minimum),
+        storageLocation: stock?.storage_location?.trim() || null,
+      });
+    }
+
+    if (catalog.data.length < inventoryBatchSize) break;
+  }
+
+  return items;
+}
+
+async function readItemMovements(supabase: Supabase, nest: NestRow, teams: AppTeam[], itemId: string) {
+  if (!itemIdPattern.test(itemId)) {
+    return NextResponse.json({ error: "Choose a valid catalog item." }, { status: 400 });
+  }
+
+  // Keep the same country, team and catalog scope as the stock list.
+  const item = await visibleCatalog(supabase, nest, teams).eq("item_id", itemId).maybeSingle();
+  if (item.error) throw new Error(item.error.message);
+  if (!item.data) {
+    return NextResponse.json({ error: "This item is unavailable at the selected nest." }, { status: 404 });
+  }
+
+  const { data, error } = await supabase
+    .from("app_stock_movements")
+    .select("movement_type, quantity_delta, unit, reference, created_at")
+    .eq("nest_id", nest.nest_id)
+    .eq("item_id", itemId)
+    .order("created_at", { ascending: false })
+    .limit(8);
+  if (error) {
+    if (error.code === "42501") {
+      return NextResponse.json({ error: "Movement history is unavailable for your access." }, { status: 403 });
+    }
+    throw new Error(error.message);
+  }
+
+  const movements: LeadInventoryMovement[] = data.map((row) => ({
+    type: row.movement_type,
+    quantity: Number(row.quantity_delta),
+    unit: row.unit,
+    reference: row.reference,
+    createdAt: row.created_at,
+  }));
+  return NextResponse.json({ movements }, { headers: { "Cache-Control": "no-store" } });
+}
+
 export async function GET(request: Request) {
   try {
     const user = await getUserContext();
@@ -130,7 +245,8 @@ export async function GET(request: Request) {
 
     const supabase = await createClient();
     const nests = await getAccessibleNests(supabase, user);
-    const requestedNestId = new URL(request.url).searchParams.get("nestId");
+    const params = new URL(request.url).searchParams;
+    const requestedNestId = params.get("nestId");
 
     const selectedNest = requestedNestId
       ? nests.find((nest) => String(nest.nest_id) === requestedNestId)
@@ -186,42 +302,12 @@ export async function GET(request: Request) {
       );
     }
 
-    const { data: itemRows, error: itemError } = await supabase
-      .from("app_items")
-      .select("item_id, item_code, product_name, team, subcategory, unit")
-      .eq("country", selectedNest.country)
-      .eq("is_active", true)
-      .in("team", allowedTeams)
-      .order("product_name", { ascending: true });
-
-    if (itemError) throw new Error(itemError.message);
-
-    const items = itemRows ?? [];
-    const itemIds = items.map((item) => item.item_id);
-
-    type StockRow = {
-      item_id: string;
-      quantity: number;
-      unit: string | null;
-      updated_at: string | null;
-    };
-
-    let stockRows: StockRow[] = [];
-
-    if (itemIds.length > 0) {
-      const { data, error } = await supabase
-        .from("app_stock_balances")
-        .select("item_id, quantity, unit, updated_at")
-        .eq("nest_id", selectedNest.nest_id)
-        .in("item_id", itemIds);
-
-      if (error) throw new Error(error.message);
-      stockRows = (data ?? []) as StockRow[];
+    const itemId = params.get("itemId");
+    if (itemId !== null) {
+      return await readItemMovements(supabase, selectedNest, allowedTeams, itemId);
     }
 
-    const stockByItem = new Map<string, StockRow>(
-      stockRows.map((row) => [row.item_id, row]),
-    );
+    const items = await readInventory(supabase, selectedNest, allowedTeams);
 
     const nestOptions = nests.filter((nest) => {
       if (hasBroadNestAccess) return true;
@@ -264,22 +350,7 @@ export async function GET(request: Request) {
           countryName: formatCountry(selectedNest.country),
         },
         allowedTeams,
-        items: items.map((item) => {
-          const stock = stockByItem.get(item.item_id);
-
-          return {
-            id: item.item_id,
-            code: item.item_code ?? "",
-            name: item.product_name,
-            team: item.team,
-            category: item.subcategory,
-            uom: stock?.unit ?? item.unit,
-            stockQuantity:
-              stock === undefined ? null : Number(stock.quantity),
-            stockUnit: stock?.unit ?? null,
-            stockUpdatedAt: stock?.updated_at ?? null,
-          };
-        }),
+        items,
         pendingAccessRequests: (requestRows ?? []).map((row) => ({
           id: row.request_id,
           requesterName: row.requester_name ?? "",
