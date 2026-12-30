@@ -139,17 +139,15 @@ function LeadWorkspaceLinks({
   const linkClass = "flex min-h-10 items-center gap-2 rounded-lg px-2.5 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-200 md:min-h-11";
   const activeClass = "bg-white/15 text-white ring-1 ring-inset ring-white/20";
   const idleClass = "text-violet-100 hover:bg-white/10 hover:text-white";
-  const workspaceLinks = [
+  const links = [
     { label: leadDashboardViews.overview.label, href: "/lead/dashboard?view=overview", icon: "dashboard", active: view === "overview" },
     { label: leadDashboardViews.fuel.label, href: "/lead/dashboard?view=fuel", icon: "expenses", active: view === "fuel" },
-    { label: "Quarterly expenses", href: "/expenses/dashboard", icon: "finance", active: false },
     { label: leadDashboardViews.inventory.label, href: "/lead/dashboard?view=inventory", icon: "quartermaster", active: view === "inventory" },
     { label: leadDashboardViews.access.label, href: "/lead/dashboard?view=access", icon: "lead", active: view === "access" },
   ] satisfies { label: string; href: string; icon: NavigationIconName; active: boolean }[];
-  const links = workspaceLinks.filter((link) => link.href !== "/expenses/dashboard" || accessibleHrefs.includes(link.href));
-  const otherLinks = navigationItems.filter((item) =>
-    accessibleHrefs.includes(item.href) && !links.some((link) => link.href === item.href) && item.href !== "/lead/dashboard",
-  );
+  const otherLinks = navigationItems
+    .filter((item) => item.href !== "/lead/dashboard" && accessibleHrefs.includes(item.href))
+    .map((item) => item.href === "/expenses/dashboard" ? { ...item, label: "Quarterly expenses" } : item);
 
   return (
     <>
