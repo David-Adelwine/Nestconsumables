@@ -90,6 +90,7 @@ function NestLeadDashboard() {
   const [reviewMessage, setReviewMessage] = useState("");
   const [reviewingRequestId, setReviewingRequestId] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
+  const [dashboardCheckedAt, setDashboardCheckedAt] = useState<string | null>(null);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -116,8 +117,10 @@ function NestLeadDashboard() {
           );
         }
 
+        if (controller.signal.aborted) return;
         const data = result as DashboardData;
         setDashboard(data);
+        setDashboardCheckedAt(new Date().toISOString());
 
         if (!selectedNestId) {
           setSelectedNestId(data.assignedNest.id);
@@ -199,6 +202,8 @@ function NestLeadDashboard() {
   const assignedNest = dashboard?.assignedNest;
   const availableNests = dashboard?.availableNests ?? [];
   const pendingAccessRequests = dashboard?.pendingAccessRequests ?? [];
+  const showInventory = view === "inventory" && assignedNest?.id === selectedNestId;
+
 
   const trackedCount = items.filter(
     (item) => item.stockQuantity !== null,
@@ -243,7 +248,7 @@ function NestLeadDashboard() {
         </header>
 
         {error && <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
-        {loading && <p role="status" className="mb-4 text-sm text-slate-600">Loading assigned nest…</p>}
+        {loading && !showInventory && <p role="status" className="mb-4 text-sm text-slate-600">Loading assigned nest…</p>}
 
         {view === "fuel" && assignedNest && assignedNest.id === selectedNestId && (
           <FuelApprovalQueue key={assignedNest.id} nestId={assignedNest.id} />
@@ -454,8 +459,20 @@ function NestLeadDashboard() {
 
         )}
 
-        {view === "inventory" && assignedNest && assignedNest.id === selectedNestId && (
-          <LeadInventory key={assignedNest.id} nestId={assignedNest.id} teams={allowedTeams} items={items} />
+        {showInventory && assignedNest && (
+          <LeadInventory
+            key={assignedNest.id}
+            nestId={assignedNest.id}
+            teams={allowedTeams}
+            items={items}
+            checkedAt={dashboardCheckedAt}
+            refreshing={loading}
+            onRefresh={() => {
+              if (loading) return;
+              setLoading(true);
+              setRefreshKey((current) => current + 1);
+            }}
+          />
         )}
       </div>
     </div>

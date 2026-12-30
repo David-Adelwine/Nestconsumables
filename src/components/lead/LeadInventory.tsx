@@ -66,7 +66,7 @@ function StockBadge({ item }: { item: LeadInventoryItem }) {
   return <span className={`inline-block rounded-full px-2 py-1 text-xs font-semibold whitespace-nowrap ${pill}`}>{label}</span>;
 }
 
-function MovementHistory({ nestId, itemId }: { nestId: string; itemId: string }) {
+function MovementHistory({ nestId, itemId, checkedAt }: { nestId: string; itemId: string; checkedAt: string | null }) {
   const [result, setResult] = useState<{ movements: LeadInventoryMovement[] } | { error: string } | null>(null);
 
   useEffect(() => {
@@ -86,7 +86,7 @@ function MovementHistory({ nestId, itemId }: { nestId: string; itemId: string })
     }
     void load();
     return () => controller.abort();
-  }, [nestId, itemId]);
+  }, [nestId, itemId, checkedAt]);
 
   return (
     <div className="mt-4 border-t border-violet-100 pt-3">
@@ -117,9 +117,10 @@ function MovementHistory({ nestId, itemId }: { nestId: string; itemId: string })
   );
 }
 
-function ItemDetails({ item, nestId, detailsRef }: {
+function ItemDetails({ item, nestId, checkedAt, detailsRef }: {
   item: LeadInventoryItem;
   nestId: string;
+  checkedAt: string | null;
   detailsRef: React.RefObject<HTMLElement | null>;
 }) {
   const unit = item.stockUnit ?? item.uom;
@@ -156,12 +157,21 @@ function ItemDetails({ item, nestId, detailsRef }: {
           </div>
         ))}
       </dl>
-      <MovementHistory key={`${nestId}:${item.id}`} nestId={nestId} itemId={item.id} />
+      <MovementHistory key={`${nestId}:${item.id}`} nestId={nestId} itemId={item.id} checkedAt={checkedAt} />
     </section>
   );
 }
 
-export function LeadInventory({ items, teams, nestId }: { items: LeadInventoryItem[]; teams: AppTeam[]; nestId: string }) {
+export function LeadInventory({
+  items, teams, nestId, checkedAt, refreshing, onRefresh,
+}: {
+  items: LeadInventoryItem[];
+  teams: AppTeam[];
+  nestId: string;
+  checkedAt: string | null;
+  refreshing: boolean;
+  onRefresh: () => void;
+}) {
   const [team, setTeam] = useState<TeamFilter>("all");
   const [stockFilter, setStockFilter] = useState<StockFilter>("all");
   const [category, setCategory] = useState("");
@@ -198,7 +208,7 @@ export function LeadInventory({ items, teams, nestId }: { items: LeadInventoryIt
   const currentPage = Math.min(page, pageCount);
   const start = (currentPage - 1) * itemsPerPage;
   const rows = filtered.slice(start, start + itemsPerPage);
-  const selected = rows.find((item) => item.id === selectedId) ?? rows[0];
+  const selected = filtered.find((item) => item.id === selectedId) ?? rows[0];
 
   const metrics = [
     { value: "all", label: "Catalog items", count: items.length, icon: "stock", tone: "bg-violet-100 text-violet-900" },
@@ -271,7 +281,26 @@ export function LeadInventory({ items, teams, nestId }: { items: LeadInventoryIt
         <section aria-labelledby="inventory-catalog-title" className={cardClass}>
           <div className="flex flex-wrap items-start justify-between gap-2 px-3.5 pt-3.5 pb-2">
             <div><h2 id="inventory-catalog-title" className="text-lg font-bold tracking-tight">Inventory catalog</h2><p className="text-xs text-slate-600">{team === "all" ? "All assigned teams" : leadTeamLabels[team]}</p></div>
-            <p aria-live="polite" className="rounded-lg bg-violet-50 px-2 py-1 text-xs font-semibold text-violet-950">{filtered.length.toLocaleString()} {filtered.length === 1 ? "item" : "items"}</p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p aria-live="polite" className="rounded-lg bg-violet-50 px-2 py-1 text-xs font-semibold text-violet-950">{filtered.length.toLocaleString()} {filtered.length === 1 ? "item" : "items"}</p>
+              <button
+                type="button"
+                disabled={refreshing}
+                className={`${buttonClass} inline-flex min-h-9 items-center gap-1.5`}
+                onClick={() => {
+                  if (selected) setSelectedId(selected.id);
+                  onRefresh();
+                }}
+              >
+                <svg aria-hidden="true" viewBox="0 0 24 24" className={`size-4 ${refreshing ? "motion-safe:animate-spin" : ""}`} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+                  <path d="M20 7v5h-5M4 17v-5h5m-4.2-3A7.5 7.5 0 0 1 17.5 6L20 9m-16 6 2.5 3a7.5 7.5 0 0 0 12.7-3" />
+                </svg>
+                {refreshing ? "Refreshing…" : "Refresh stock"}
+              </button>
+            </div>
+            <p role="status" className="w-full text-xs text-slate-600">
+              {checkedAt && <>Last checked <time dateTime={checkedAt}>{formatDate(checkedAt)}</time></>}
+            </p>
           </div>
           <div className="grid grid-cols-2 gap-2 px-3 pb-2 lg:grid-cols-[minmax(0,1.55fr)_minmax(0,1fr)_minmax(0,1fr)]">
             <input type="search" placeholder="Search item, code or location" aria-label="Search inventory" className={`${fieldClass} col-span-2 lg:col-span-1`} value={search} onChange={(event) => { setSearch(event.target.value); setPage(1); }} />
@@ -319,15 +348,15 @@ export function LeadInventory({ items, teams, nestId }: { items: LeadInventoryIt
             <nav aria-label="Inventory pages" className="flex flex-wrap items-center justify-between gap-2 border-t border-violet-100 px-3 py-2 text-xs text-slate-600">
               <p>{start + 1}–{start + rows.length} of {filtered.length.toLocaleString()} items</p>
               <div className="flex gap-1.5">
-                <button type="button" className={buttonClass} disabled={currentPage === 1} onClick={() => setPage(currentPage - 1)}>Previous</button>
-                <button type="button" className={buttonClass} disabled={currentPage === pageCount} onClick={() => setPage(currentPage + 1)}>Next</button>
+                <button type="button" className={buttonClass} disabled={currentPage === 1} onClick={() => { setSelectedId(""); setPage(currentPage - 1); }}>Previous</button>
+                <button type="button" className={buttonClass} disabled={currentPage === pageCount} onClick={() => { setSelectedId(""); setPage(currentPage + 1); }}>Next</button>
               </div>
             </nav>
           )}
         </section>
 
         {selected
-          ? <ItemDetails item={selected} nestId={nestId} detailsRef={detailsRef} />
+          ? <ItemDetails item={selected} nestId={nestId} checkedAt={checkedAt} detailsRef={detailsRef} />
           : <section className={`${cardClass} p-4 text-sm text-slate-600`}>Select an item to see its stock details.</section>}
       </div>
     </div>
