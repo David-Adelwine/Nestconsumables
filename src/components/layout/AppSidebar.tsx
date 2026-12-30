@@ -5,6 +5,8 @@ import Link from "next/link";
 import { usePathname, useSearchParams } from "next/navigation";
 import { getLeadDashboardView, leadDashboardViews } from "@/lib/lead/dashboard-views";
 
+import { useLeadPendingWork } from "./LeadPendingWork";
+
 type NavigationIconName =
   | "dashboard"
   | "finance"
@@ -136,15 +138,22 @@ function LeadWorkspaceLinks({
   collapsed: boolean;
 }) {
   const view = getLeadDashboardView(useSearchParams()?.get("view"));
+  const pendingWork = useLeadPendingWork();
   const linkClass = "flex min-h-10 items-center gap-2 rounded-lg px-2.5 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-200 md:min-h-11";
   const activeClass = "bg-white/15 text-white ring-1 ring-inset ring-white/20";
   const idleClass = "text-violet-100 hover:bg-white/10 hover:text-white";
   const links = [
     { label: leadDashboardViews.overview.label, href: "/lead/dashboard?view=overview", icon: "dashboard", active: view === "overview" },
-    { label: leadDashboardViews.fuel.label, href: "/lead/dashboard?view=fuel", icon: "expenses", active: view === "fuel" },
+    { label: leadDashboardViews.fuel.label, href: "/lead/dashboard?view=fuel", icon: "expenses", active: view === "fuel", pending: pendingWork?.fuel },
     { label: leadDashboardViews.inventory.label, href: "/lead/dashboard?view=inventory", icon: "quartermaster", active: view === "inventory" },
-    { label: leadDashboardViews.access.label, href: "/lead/dashboard?view=access", icon: "lead", active: view === "access" },
-  ] satisfies { label: string; href: string; icon: NavigationIconName; active: boolean }[];
+    { label: leadDashboardViews.access.label, href: "/lead/dashboard?view=access", icon: "lead", active: view === "access", pending: pendingWork?.access },
+  ] satisfies {
+    label: string;
+    href: string;
+    icon: NavigationIconName;
+    active: boolean;
+    pending?: number | null;
+  }[];
   const otherLinks = navigationItems
     .filter((item) => item.href !== "/lead/dashboard" && accessibleHrefs.includes(item.href))
     .map((item) => item.href === "/expenses/dashboard" ? { ...item, label: "Quarterly expenses" } : item);
@@ -152,13 +161,22 @@ function LeadWorkspaceLinks({
   return (
     <>
       <nav aria-label="Nest Lead navigation" id="main-navigation" className="flex flex-wrap gap-1 md:flex-col">
-        {links.map(({ label, href, icon, active }) => (
-          <Link key={href} href={href} aria-current={active ? "page" : undefined} aria-label={label} title={collapsed ? label : undefined}
-            className={`${linkClass} ${active ? activeClass : idleClass} ${collapsed ? "md:justify-center" : ""}`}>
-            <span className={active ? "text-lime-200" : "text-violet-200"}><NavigationIcon name={icon} /></span>
-            <span className={collapsed ? "md:sr-only" : ""}>{label}</span>
-          </Link>
-        ))}
+        {links.map(({ label, href, icon, active, pending }) => {
+          const count = pending ?? 0;
+          const accessibleLabel = count > 0 ? `${label}, ${count} pending` : label;
+          return (
+            <Link key={href} href={href} aria-current={active ? "page" : undefined} aria-label={accessibleLabel} title={collapsed ? accessibleLabel : undefined}
+              className={`${linkClass} ${active ? activeClass : idleClass} ${collapsed ? "md:justify-center md:gap-1 md:px-1" : ""}`}>
+              <span className={active ? "text-lime-200" : "text-violet-200"}><NavigationIcon name={icon} /></span>
+              <span className={collapsed ? "md:sr-only" : "flex-1"}>{label}</span>
+              {count > 0 && (
+                <span aria-hidden="true" className="shrink-0 rounded-full bg-lime-200 px-1.5 py-0.5 text-center text-xs font-bold tabular-nums text-violet-950">
+                  {count > 99 ? "99+" : count}
+                </span>
+              )}
+            </Link>
+          );
+        })}
       </nav>
       {otherLinks.length > 0 && (
         <nav aria-label="Other dashboards" className="mt-3 flex flex-wrap gap-1 border-t border-white/15 pt-3 md:mt-5 md:flex-col">

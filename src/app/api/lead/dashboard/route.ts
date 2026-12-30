@@ -1,4 +1,6 @@
 import { NextResponse } from "next/server";
+import { canManageAccessRequest, isOwnAccessRequest } from "@/lib/auth/access-request-review";
+import { countPendingFuelApprovals } from "@/lib/lead/fuel-review";
 import type { LeadInventoryItem, LeadInventoryMovement } from "@/lib/lead/inventory";
 import { createClient } from "@/lib/supabase/server";
 import {
@@ -223,6 +225,29 @@ async function readItemMovements(supabase: Supabase, nest: NestRow, teams: AppTe
   return NextResponse.json({ movements }, { headers: { "Cache-Control": "no-store" } });
 }
 
+async function readPendingAccessRequests(supabase: Supabase, user: AppUser, nestId: number) {
+  // RLS limits this query to requests the signed-in user can review.
+  // This dashboard queue shows pending Quartermaster requests for the
+  // currently selected nest.
+  const { data: requestRows, error: requestError } = await supabase
+    .from("app_access_requests")
+    .select(
+      "request_id, requester_name, requester_email, requested_role, requested_country, requested_nest_id, requested_team, reason, created_at",
+    )
+    .eq("status", "pending")
+    .eq("requested_role", "quartermaster")
+    .eq("requested_nest_id", nestId)
+    .order("created_at", { ascending: true });
+
+  if (requestError) throw new Error(requestError.message);
+  const reviewableRequests = await Promise.all((requestRows ?? []).map(async (row) => {
+    if (!row.requester_email || isOwnAccessRequest(user, row.requester_email)) return null;
+    return await canManageAccessRequest(user, row) ? row : null;
+  }));
+
+  return reviewableRequests.filter((row) => row !== null);
+}
+
 export async function GET(request: Request) {
   try {
     const user = await getUserContext();
@@ -307,7 +332,28 @@ export async function GET(request: Request) {
       return await readItemMovements(supabase, selectedNest, allowedTeams, itemId);
     }
 
-    const items = await readInventory(supabase, selectedNest, allowedTeams);
+    if (params.get("pendingCounts") === "1") {
+      const [access, fuel] = await Promise.allSettled([
+        readPendingAccessRequests(supabase, user, selectedNest.nest_id),
+        countPendingFuelApprovals(user, String(selectedNest.nest_id)),
+      ]);
+
+      if (access.status === "rejected") console.error("Pending access count failed:", access.reason);
+      if (fuel.status === "rejected") console.error("Pending fuel count failed:", fuel.reason);
+
+      return NextResponse.json(
+        {
+          access: access.status === "fulfilled" ? access.value.length : null,
+          fuel: fuel.status === "fulfilled" ? fuel.value : null,
+        },
+        { headers: { "Cache-Control": "private, no-store" } },
+      );
+    }
+
+    const [items, requestRows] = await Promise.all([
+      readInventory(supabase, selectedNest, allowedTeams),
+      readPendingAccessRequests(supabase, user, selectedNest.nest_id),
+    ]);
 
     const nestOptions = nests.filter((nest) => {
       if (hasBroadNestAccess) return true;
@@ -316,21 +362,6 @@ export async function GET(request: Request) {
         (access) => access.nestId === String(nest.nest_id),
       );
     });
-
-    // RLS limits this query to requests the signed-in user can review.
-    // This dashboard queue shows pending Quartermaster requests for the
-    // currently selected nest.
-    const { data: requestRows, error: requestError } = await supabase
-      .from("app_access_requests")
-      .select(
-        "request_id, requester_name, requester_email, requested_role, requested_country, requested_nest_id, requested_team, reason, created_at",
-      )
-      .eq("status", "pending")
-      .eq("requested_role", "quartermaster")
-      .eq("requested_nest_id", selectedNest.nest_id)
-      .order("created_at", { ascending: true });
-
-    if (requestError) throw new Error(requestError.message);
 
     return NextResponse.json(
       {
@@ -351,7 +382,7 @@ export async function GET(request: Request) {
         },
         allowedTeams,
         items,
-        pendingAccessRequests: (requestRows ?? []).map((row) => ({
+        pendingAccessRequests: requestRows.map((row) => ({
           id: row.request_id,
           requesterName: row.requester_name ?? "",
           requesterEmail: row.requester_email ?? "",

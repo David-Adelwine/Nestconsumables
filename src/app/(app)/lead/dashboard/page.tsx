@@ -1,6 +1,7 @@
 "use client";
 
 import { FuelApprovalQueue } from "@/components/expenses/FuelApprovalQueue";
+import { useRefreshLeadPendingWork } from "@/components/layout/LeadPendingWork";
 import { LeadInventory } from "@/components/lead/LeadInventory";
 import Link from "next/link";
 import { Suspense, useEffect, useState } from "react";
@@ -90,7 +91,10 @@ function NestLeadDashboard() {
   const [reviewMessage, setReviewMessage] = useState("");
   const [reviewingRequestId, setReviewingRequestId] = useState("");
   const [refreshKey, setRefreshKey] = useState(0);
+  const [pendingRevision, setPendingRevision] = useState(0);
   const [dashboardCheckedAt, setDashboardCheckedAt] = useState<string | null>(null);
+
+  useRefreshLeadPendingWork(selectedNestId, pendingRevision);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -186,6 +190,7 @@ function NestLeadDashboard() {
       }
 
       setRefreshKey((current) => current + 1);
+      setPendingRevision((current) => current + 1);
     } catch (reviewActionError) {
       setReviewError(
         reviewActionError instanceof Error
@@ -251,7 +256,11 @@ function NestLeadDashboard() {
         {loading && !showInventory && <p role="status" className="mb-4 text-sm text-slate-600">Loading assigned nest…</p>}
 
         {view === "fuel" && assignedNest && assignedNest.id === selectedNestId && (
-          <FuelApprovalQueue key={assignedNest.id} nestId={assignedNest.id} />
+          <FuelApprovalQueue
+            key={assignedNest.id}
+            nestId={assignedNest.id}
+            onReviewed={() => setPendingRevision((current) => current + 1)}
+          />
         )}
 
         {view === "overview" && (

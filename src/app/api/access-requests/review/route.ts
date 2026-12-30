@@ -1,15 +1,15 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { canManageAccessRequest, isOwnAccessRequest, isRequestTeam } from "@/lib/auth/access-request-review";
 import { createAdminClient } from "@/lib/supabase/admin";
 import {
   getUserContext,
   hasRole,
   type AppRole,
+  type AppTeam as RequestTeam,
 } from "@/lib/auth/get-user-context";
 
-type AppUser = NonNullable<Awaited<ReturnType<typeof getUserContext>>>;
 type Decision = "approved" | "declined";
 type RequestRole = "procurement" | "nest_lead" | "quartermaster";
-type RequestTeam = "flight" | "fulfilment" | "facilities";
 
 type AccessRequest = {
   request_id: string;
@@ -31,12 +31,6 @@ const validRoles: RequestRole[] = [
   "quartermaster",
 ];
 
-const validTeams: RequestTeam[] = [
-  "flight",
-  "fulfilment",
-  "facilities",
-];
-
 // The database CHECK constraint allows "pending", "approved", and "rejected".
 const DECLINED_DATABASE_STATUS = "rejected";
 
@@ -46,10 +40,6 @@ function isDecision(value: unknown): value is Decision {
 
 function isRequestRole(value: string): value is RequestRole {
   return validRoles.includes(value as RequestRole);
-}
-
-function isRequestTeam(value: string | null): value is RequestTeam {
-  return value !== null && validTeams.includes(value as RequestTeam);
 }
 
 function isUuid(value: string) {
@@ -114,81 +104,6 @@ async function findAuthUserByEmail(
  * region assignment. A region assignment alone does not grant access to every
  * nest in the same country.
  */
-async function canManageRequest(
-  supabase: ReturnType<typeof createAdminClient>,
-  user: AppUser,
-  accessRequest: AccessRequest,
-) {
-  if (hasRole(user, "it_admin")) {
-    return true;
-  }
-
-  const isOpsManager = hasRole(user, "business_ops_manager");
-  const isProcurement = hasRole(user, "procurement");
-
-  // A procurement-only reviewer can review Quartermaster requests only.
-  // A reviewer who also has the Business Ops Manager role can use that role's
-  // country or region scope.
-  if (
-    isProcurement &&
-    !isOpsManager &&
-    accessRequest.requested_role !== "quartermaster"
-  ) {
-    return false;
-  }
-
-  const canReviewByCountry = isOpsManager || isProcurement;
-
-  if (canReviewByCountry && accessRequest.requested_country) {
-    if (user.countryAccess.includes(accessRequest.requested_country)) {
-      return true;
-    }
-
-    // Region access applies only when this request is for a nest assigned
-    // to one of the reviewer's regions.
-    if (
-      isOpsManager &&
-      accessRequest.requested_nest_id !== null &&
-      user.regionAccess.length > 0
-    ) {
-      const { data, error } = await supabase
-        .from("app_nest_regions")
-        .select("nest_id")
-        .eq("nest_id", accessRequest.requested_nest_id)
-        .in("region_id", user.regionAccess)
-        .limit(1);
-
-      if (error) {
-        throw new Error(
-          `Could not check reviewer region access: ${error.message}`,
-        );
-      }
-
-      if (data && data.length > 0) {
-        return true;
-      }
-    }
-  }
-
-  // Nest Leads may review Quartermaster requests for their assigned nest and
-  // team. A "*" assignment covers every team at that nest.
-  if (
-    hasRole(user, "nest_lead") &&
-    accessRequest.requested_role === "quartermaster" &&
-    accessRequest.requested_nest_id !== null &&
-    isRequestTeam(accessRequest.requested_team)
-  ) {
-    return user.nestAccess.some(
-      (assignment) =>
-        assignment.nestId === String(accessRequest.requested_nest_id) &&
-        (assignment.team === "*" ||
-          assignment.team === accessRequest.requested_team),
-    );
-  }
-
-  return false;
-}
-
 async function ensureRole(
   supabase: ReturnType<typeof createAdminClient>,
   userId: string,
@@ -611,7 +526,7 @@ export async function GET() {
     for (const accessRequest of pendingRequests) {
       if (!accessRequest.requester_email) continue;
 
-      if (await canManageRequest(supabase, user, accessRequest)) {
+      if (await canManageAccessRequest(user, accessRequest)) {
         visibleRequests.push({
           id: accessRequest.request_id,
           requesterName: accessRequest.requester_name ?? "",
@@ -735,21 +650,14 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (
-      user.email?.toLowerCase() ===
-      accessRequest.requester_email.trim().toLowerCase()
-    ) {
+    if (isOwnAccessRequest(user, accessRequest.requester_email)) {
       return NextResponse.json(
         { error: "You cannot review your own access request." },
         { status: 403 },
       );
     }
 
-    const authorized = await canManageRequest(
-      supabase,
-      user,
-      accessRequest,
-    );
+    const authorized = await canManageAccessRequest(user, accessRequest);
 
     if (!authorized) {
       return NextResponse.json(

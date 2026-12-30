@@ -1,5 +1,6 @@
 import { getUserContext, hasRole } from "@/lib/auth/get-user-context";
 import { isMissingReceiptColumn, signExpenseEvidence } from "@/lib/expenses/evidence";
+import { canReviewFuelAtNest, reviewableFuelCycleStatuses } from "@/lib/lead/fuel-review";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
 
@@ -28,7 +29,7 @@ export async function GET(request: Request) {
     if (!user?.isActive) return Response.json({ error: "Please sign in." }, { status: 401 });
 
     const nestId = new URL(request.url).searchParams.get("nestId");
-    if (!hasRole(user, "nest_lead") || !user.nestAccess.some((access) => access.nestId === nestId && access.team === "*")) {
+    if (!canReviewFuelAtNest(user, nestId)) {
       return Response.json({ entries: [], canReview: false });
     }
 
@@ -60,7 +61,7 @@ export async function GET(request: Request) {
     const assetIds = [...new Set(entries.map((entry) => entry.fuel_asset_id).filter(Boolean))];
     const [cycles, assets] = await Promise.all([
       admin.from("app_expense_cycles").select("cycle_id, currency_code, fiscal_year, quarter")
-        .in("cycle_id", cycleIds).in("status", ["open", "in_review"]),
+        .in("cycle_id", cycleIds).in("status", reviewableFuelCycleStatuses),
       assetIds.length
         ? admin.from("app_expense_fuel_assets").select("asset_id, identifier").in("asset_id", assetIds)
         : { data: [], error: null },

@@ -160,7 +160,7 @@ function ReviewDetails({
   );
 }
 
-export function FuelApprovalQueue({ nestId }: { nestId: string }) {
+export function FuelApprovalQueue({ nestId, onReviewed }: { nestId: string; onReviewed?: () => void }) {
   const [queue, setQueue] = useState<Queue | null>(null);
   const [loadError, setLoadError] = useState("");
   const [reviewError, setReviewError] = useState("");
@@ -216,6 +216,7 @@ export function FuelApprovalQueue({ nestId }: { nestId: string }) {
         ...current,
         entries: current.entries.filter((item) => item.expenseId !== entry.expenseId),
       }));
+      onReviewed?.();
       setMessage(decision === "approved" ? "Fuel expense approved and posted to Finance." : "Fuel submission returned.");
       setRevision((value) => value + 1);
     } catch (error) {
