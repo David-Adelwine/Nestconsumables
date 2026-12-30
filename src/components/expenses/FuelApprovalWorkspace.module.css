@@ -1,0 +1,117 @@
+.workspace {
+  container: fuel-review / inline-size;
+}
+
+.layout {
+  display: grid;
+  gap: 0.75rem;
+  align-items: start;
+  min-width: 0;
+}
+
+@container fuel-review (min-width: 40rem) {
+  .layout {
+    grid-template-columns: minmax(12rem, 0.7fr) minmax(0, 1.3fr);
+  }
+
+  .queue {
+    grid-row: span 2;
+  }
+}
+
+@container fuel-review (min-width: 63rem) {
+  .layout {
+    grid-template-columns: minmax(12rem, 0.85fr) minmax(0, 1.8fr) minmax(15.5rem, 1.13fr);
+  }
+
+  .queue {
+    grid-row: auto;
+  }
+
+  .preview:not(.fullPreview) .magnifier {
+    top: 0.75rem;
+    left: calc(100% + 0.5rem);
+    right: auto;
+    bottom: auto;
+    width: min(17rem, 52%);
+  }
+}
+
+.preview {
+  position: relative;
+  display: grid;
+  place-items: center;
+  min-height: 18rem;
+  padding: 0.875rem;
+  background: radial-gradient(ellipse at 50% 42%, #e3dbee, #f0edf5 84%);
+}
+
+.fullPreview {
+  min-height: 0;
+  height: min(70vh, 48rem);
+  height: min(70dvh, 48rem);
+  overflow: auto;
+}
+
+.photo {
+  position: relative;
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  overflow: hidden;
+  border-radius: 0.5rem;
+  outline-offset: 3px;
+  cursor: zoom-in;
+  touch-action: pan-y;
+}
+
+.photo img {
+  display: block;
+  width: auto;
+  height: auto;
+  max-width: 100%;
+  max-height: clamp(18rem, 44vh, 29rem);
+  object-fit: contain;
+  user-select: none;
+}
+
+.fullPreview .photo img {
+  max-height: calc(min(70dvh, 48rem) - 1.75rem);
+}
+
+.lens {
+  position: absolute;
+  pointer-events: none;
+  border: 1px solid white;
+  background: #ddd0f12e;
+  box-shadow: 0 0 0 1px #7248ae, 0 0 0 999px #24183828;
+}
+
+.magnifier {
+  position: absolute;
+  right: 0.75rem;
+  bottom: 0.75rem;
+  z-index: 3;
+  width: min(15rem, 46%);
+  pointer-events: none;
+  overflow: hidden;
+  border: 1px solid #bda7d9;
+  border-radius: 0.65rem;
+  background: white;
+  box-shadow: 0 12px 25px #34234d30;
+  visibility: hidden;
+}
+
+.magnifier.active {
+  visibility: visible;
+}
+
+.crop {
+  aspect-ratio: 1.08;
+  background-color: #e9e3f0;
+  background-repeat: no-repeat;
+}
+
+.fullPreview .magnifier {
+  width: min(18rem, 41%);
+}

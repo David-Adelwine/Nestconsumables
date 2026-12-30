@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import Link from "next/link";
-import { usePathname } from "next/navigation";
+import { usePathname, useSearchParams } from "next/navigation";
+import { getLeadDashboardView, leadDashboardViews } from "@/lib/lead/dashboard-views";
 
 type NavigationIconName =
   | "dashboard"
@@ -127,6 +128,55 @@ function NavigationIcon({ name }: { name: NavigationIconName }) {
   );
 }
 
+function LeadWorkspaceLinks({
+  accessibleHrefs,
+  collapsed,
+}: {
+  accessibleHrefs: string[];
+  collapsed: boolean;
+}) {
+  const view = getLeadDashboardView(useSearchParams()?.get("view"));
+  const linkClass = "flex min-h-10 items-center gap-2 rounded-lg px-2.5 text-sm font-semibold transition focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-violet-200 md:min-h-11";
+  const activeClass = "bg-white/15 text-white ring-1 ring-inset ring-white/20";
+  const idleClass = "text-violet-100 hover:bg-white/10 hover:text-white";
+  const workspaceLinks = [
+    { label: leadDashboardViews.overview.label, href: "/lead/dashboard?view=overview", icon: "dashboard", active: view === "overview" },
+    { label: leadDashboardViews.fuel.label, href: "/lead/dashboard?view=fuel", icon: "expenses", active: view === "fuel" },
+    { label: "Quarterly expenses", href: "/expenses/dashboard", icon: "finance", active: false },
+    { label: leadDashboardViews.inventory.label, href: "/lead/dashboard?view=inventory", icon: "quartermaster", active: view === "inventory" },
+    { label: leadDashboardViews.access.label, href: "/lead/dashboard?view=access", icon: "lead", active: view === "access" },
+  ] satisfies { label: string; href: string; icon: NavigationIconName; active: boolean }[];
+  const links = workspaceLinks.filter((link) => link.href !== "/expenses/dashboard" || accessibleHrefs.includes(link.href));
+  const otherLinks = navigationItems.filter((item) =>
+    accessibleHrefs.includes(item.href) && !links.some((link) => link.href === item.href) && item.href !== "/lead/dashboard",
+  );
+
+  return (
+    <>
+      <nav aria-label="Nest Lead navigation" id="main-navigation" className="flex flex-wrap gap-1 md:flex-col">
+        {links.map(({ label, href, icon, active }) => (
+          <Link key={href} href={href} aria-current={active ? "page" : undefined} aria-label={label} title={collapsed ? label : undefined}
+            className={`${linkClass} ${active ? activeClass : idleClass} ${collapsed ? "md:justify-center" : ""}`}>
+            <span className={active ? "text-lime-200" : "text-violet-200"}><NavigationIcon name={icon} /></span>
+            <span className={collapsed ? "md:sr-only" : ""}>{label}</span>
+          </Link>
+        ))}
+      </nav>
+      {otherLinks.length > 0 && (
+        <nav aria-label="Other dashboards" className="mt-3 flex flex-wrap gap-1 border-t border-white/15 pt-3 md:mt-5 md:flex-col">
+          {otherLinks.map(({ label, href, icon }) => (
+            <Link key={href} href={href} aria-label={label} title={collapsed ? label : undefined}
+              className={`${linkClass} ${idleClass} ${collapsed ? "md:justify-center" : ""}`}>
+              <NavigationIcon name={icon} />
+              <span className={collapsed ? "md:sr-only" : ""}>{label}</span>
+            </Link>
+          ))}
+        </nav>
+      )}
+    </>
+  );
+}
+
 export function AppSidebar({
   accessibleHrefs,
 }: {
@@ -134,6 +184,32 @@ export function AppSidebar({
 }) {
   const pathname = usePathname();
   const [isCollapsed, setIsCollapsed] = useState(false);
+
+  if (pathname === "/lead/dashboard" && accessibleHrefs.includes(pathname)) {
+    return (
+      <aside data-lead-sidebar className={`shrink-0 bg-linear-to-b from-[#2d1b45] to-[#21152f] px-3 py-3 text-white md:min-h-screen md:py-6 ${isCollapsed ? "md:w-20" : "md:w-56"}`}>
+        <div className={`mb-2 flex items-center gap-2 px-1 md:mb-6 ${isCollapsed ? "md:flex-col" : "md:justify-between"}`}>
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="grid size-9 shrink-0 place-items-center rounded-xl bg-lime-200 text-lg font-black text-violet-950" aria-hidden="true">N</span>
+            <div className={isCollapsed ? "md:sr-only" : "min-w-0"}>
+              <p className="truncate text-sm font-bold tracking-tight">Consumables</p>
+              <p className="text-xs text-violet-200">Nest operations</p>
+            </div>
+          </div>
+          <button type="button" onClick={() => setIsCollapsed(!isCollapsed)}
+            aria-label={isCollapsed ? "Expand navigation" : "Collapse navigation"} aria-expanded={!isCollapsed} aria-controls="main-navigation"
+            className="hidden size-8 shrink-0 place-items-center rounded-lg border border-white/25 text-violet-100 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-violet-200 md:grid">
+            <svg aria-hidden="true" viewBox="0 0 20 20" className={`size-4 ${isCollapsed ? "rotate-180" : ""}`} fill="none" stroke="currentColor" strokeWidth="1.7" strokeLinecap="round" strokeLinejoin="round">
+              <path d="m12.5 4.5-5 5.5 5 5.5" />
+            </svg>
+          </button>
+        </div>
+        <Suspense>
+          <LeadWorkspaceLinks accessibleHrefs={accessibleHrefs} collapsed={isCollapsed} />
+        </Suspense>
+      </aside>
+    );
+  }
 
   return (
     <aside

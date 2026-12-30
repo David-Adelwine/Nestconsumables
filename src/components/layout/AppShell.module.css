@@ -1,0 +1,9 @@
+.shell:has(> [data-lead-sidebar]) .content {
+  padding: 0;
+}
+
+@media (max-width: 767px) {
+  .shell:has(> [data-lead-sidebar]) {
+    flex-direction: column;
+  }
+}

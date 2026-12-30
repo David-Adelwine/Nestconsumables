@@ -2,7 +2,9 @@
 
 import { FuelApprovalQueue } from "@/components/expenses/FuelApprovalQueue";
 import Link from "next/link";
-import { useEffect, useMemo, useState } from "react";
+import { Suspense, useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "next/navigation";
+import { getLeadDashboardView, leadDashboardViews } from "@/lib/lead/dashboard-views";
 
 type Team = "flight" | "fulfilment" | "facilities";
 type TeamFilter = Team | "all";
@@ -95,6 +97,15 @@ function teamIcon(team: Team) {
 }
 
 export default function NestLeadDashboardPage() {
+  return (
+    <Suspense fallback={<p className="p-6 text-sm text-slate-600">Loading Nest Lead workspace…</p>}>
+      <NestLeadDashboard />
+    </Suspense>
+  );
+}
+
+function NestLeadDashboard() {
+  const view = getLeadDashboardView(useSearchParams()?.get("view"));
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [selectedNestId, setSelectedNestId] = useState("");
   const [teamFilter, setTeamFilter] = useState<TeamFilter>("all");
@@ -290,124 +301,68 @@ export default function NestLeadDashboardPage() {
       : allowedTeams.map((team) => teamLabels[team]).join(" · ");
 
   return (
-    <main className="min-h-screen bg-slate-50 px-4 py-7 text-slate-900 sm:px-6 lg:px-10">
-      <div className="mx-auto max-w-7xl">
-        <header className="relative overflow-hidden rounded-2xl border border-violet-200 bg-gradient-to-br from-violet-100 via-white to-white p-6 shadow-sm sm:p-8">
-          <div className="absolute -right-12 -top-16 h-48 w-48 rounded-full bg-violet-100/80 blur-2xl" />
-          <div className="relative flex flex-col justify-between gap-5 sm:flex-row sm:items-end">
-            <div>
-              <p className="text-xs font-bold uppercase tracking-[0.16em] text-violet-800">
-                Nest Lead workspace
-              </p>
-              <h1 className="mt-2 text-3xl font-bold tracking-tight text-slate-950 sm:text-4xl">
-                Nest inventory overview
-              </h1>
-              <p className="mt-2 max-w-2xl text-sm leading-6 text-slate-600">
-                Review team stock, explore the nest catalog, and manage
-                Quartermaster access requests.
-              </p>
-            </div>
-
-            {availableNests.length > 1 ? (
-              <label className="relative w-full sm:max-w-xs">
-                <span className="mb-1.5 block text-xs font-bold uppercase tracking-wide text-slate-600">
-                  Assigned nest
-                </span>
-                <select
-                  value={selectedNestId}
-                  onChange={(event) => {
-                    setSelectedNestId(event.target.value);
-                    setTeamFilter("all");
-                    setCategoryFilter("");
-                    setReviewError("");
-                    setReviewWarning("");
-                    setReviewMessage("");
-                  }}
-                  className="h-11 w-full rounded-xl border border-violet-200 bg-white px-3 text-sm font-semibold text-slate-950 shadow-sm outline-none transition focus:border-violet-500 focus:ring-4 focus:ring-violet-100"
-                >
-                  {availableNests.map((nest) => (
-                    <option key={nest.id} value={nest.id}>
-                      {nest.code} · {nest.name}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              <div className="inline-flex w-fit items-center gap-2.5 rounded-xl border border-violet-200 bg-white px-3.5 py-3 shadow-sm">
-                <span className="h-2.5 w-2.5 rounded-full bg-violet-700 ring-4 ring-violet-100" />
-                <span className="text-xs font-medium text-slate-600">
-                  Assigned nest
-                </span>
-                <span className="rounded-lg bg-violet-100 px-2.5 py-1.5 text-sm font-bold text-violet-950">
-                  {assignedNest?.code ?? (loading ? "Loading…" : "—")}
-                </span>
-              </div>
-            )}
+    <div className="min-h-screen bg-[#f6f5f9] px-3 py-5 text-[#201a2d] sm:px-6 lg:px-7">
+      <div className="mx-auto max-w-[1600px]">
+        <header className="mb-5 flex flex-wrap items-end justify-between gap-4">
+          <div>
+            <h1 className="text-3xl font-bold tracking-tight sm:text-[2.125rem]">{leadDashboardViews[view].label}</h1>
+            <p className="mt-1.5 text-sm text-slate-600">{leadDashboardViews[view].description}</p>
           </div>
+          {availableNests.length > 1 ? (
+            <label className="flex min-w-0 items-center gap-2 text-sm font-semibold text-slate-700">
+              <span className="shrink-0">Assigned nest</span>
+              <select
+                value={selectedNestId}
+                onChange={(event) => {
+                  setSelectedNestId(event.target.value);
+                  setTeamFilter("all");
+                  setCategoryFilter("");
+                  setReviewError("");
+                  setReviewWarning("");
+                  setReviewMessage("");
+                }}
+                className="min-w-0 rounded-lg border border-violet-200 bg-white px-2.5 py-2 text-sm font-semibold text-violet-950 focus-visible:outline-2 focus-visible:outline-violet-600"
+              >
+                {availableNests.map((nest) => (
+                  <option key={nest.id} value={nest.id}>{nest.code} · {nest.name}</option>
+                ))}
+              </select>
+            </label>
+          ) : assignedNest && (
+            <p className="rounded-lg border border-violet-200 bg-white px-3 py-2 text-sm font-bold text-violet-950">
+              {assignedNest.code} · {assignedNest.name}
+            </p>
+          )}
         </header>
 
-        <nav
-          aria-label="Nest lead dashboard views"
-          className="mt-4 flex flex-wrap gap-2"
-        >
-          <Link
-            href="/lead/dashboard"
-            aria-current="page"
-            className="rounded-xl border border-violet-200 bg-violet-100 px-4 py-2.5 text-sm font-bold text-violet-950 shadow-sm"
-          >
-            Nest inventory
-          </Link>
-          <Link
-            href="/expenses/dashboard"
-            className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-sm font-bold text-slate-700 transition hover:border-violet-300 hover:bg-violet-50 hover:text-violet-900"
-          >
-            Quarterly expenses
-          </Link>
-        </nav>
+        {error && <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
+        {loading && <p role="status" className="mb-4 text-sm text-slate-600">Loading assigned nest…</p>}
 
-        {error && (
-          <div
-            role="alert"
-            className="mt-5 rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-800 shadow-sm"
-          >
-            {error}
-          </div>
+        {view === "fuel" && assignedNest && assignedNest.id === selectedNestId && (
+          <FuelApprovalQueue key={assignedNest.id} nestId={assignedNest.id} />
         )}
 
-        <section className="mt-6 flex flex-col gap-4 rounded-2xl border border-violet-200 bg-white p-5 shadow-sm sm:flex-row sm:items-center sm:p-6">
-          <div className="flex h-12 w-12 shrink-0 items-center justify-center rounded-xl bg-violet-100 text-2xl text-violet-900">
-            ⌖
-          </div>
-
-          <div className="min-w-0">
-            <p className="text-xs font-bold uppercase tracking-wide text-violet-800">
-              Assigned location
-            </p>
-            <h2 className="mt-1 text-lg font-bold text-slate-950">
-              {assignedNest
-                ? `${assignedNest.code} · ${assignedNest.name}`
-                : loading
-                  ? "Loading assigned nest…"
-                  : "No assigned nest"}
-            </h2>
-            <p className="mt-1 text-sm text-slate-600">
-              {assignedNest?.countryName ?? ""}
-            </p>
-          </div>
-
-          <div className="sm:ml-auto sm:text-right">
-            <p className="text-xs font-medium text-slate-500">Teams covered</p>
-            <p className="mt-1 text-sm font-semibold text-slate-900">
-              {assignedTeamLabel || "—"}
-            </p>
-          </div>
-
-          <span className="w-fit rounded-full border border-violet-200 bg-violet-50 px-3 py-1.5 text-[10px] font-bold tracking-wide text-violet-900 sm:ml-3">
-            Get Lead Insight
-          </span>
-        </section>
-
-        {assignedNest && !loading && <FuelApprovalQueue key={assignedNest.id} nestId={assignedNest.id} />}
+        {view === "overview" && (
+          <>
+            {assignedNest && (
+              <section className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-100 bg-white p-4 shadow-sm">
+                <div>
+                  <h2 className="font-bold text-slate-950">{assignedNest.code} · {assignedNest.name}</h2>
+                  <p className="mt-1 text-sm text-slate-600">{[assignedNest.countryName, assignedTeamLabel].filter(Boolean).join(" · ")}</p>
+                </div>
+                <Link href="/lead/dashboard?view=fuel" className="rounded-lg bg-violet-800 px-3 py-2 text-sm font-semibold text-white hover:bg-violet-900">Open fuel approvals</Link>
+              </section>
+            )}
+            <section aria-label="Nest work" className="mb-4 grid gap-3 sm:grid-cols-2">
+              <Link href="/lead/dashboard?view=inventory" className="rounded-xl border border-violet-100 bg-white p-4 shadow-sm hover:border-violet-300">
+                <span className="block font-bold text-violet-950">Team inventory</span>
+                <span className="text-sm text-slate-600">{trackedCount} catalog items with stock records</span>
+              </Link>
+              <Link href="/lead/dashboard?view=access" className="rounded-xl border border-violet-100 bg-white p-4 shadow-sm hover:border-violet-300">
+                <span className="block font-bold text-violet-950">Access requests</span>
+                <span className="text-sm text-slate-600">{pendingAccessRequests.length} pending Quartermaster requests</span>
+              </Link>
+            </section>
 
         <section
           aria-label="Nest inventory summary"
@@ -438,6 +393,10 @@ export default function NestLeadDashboardPage() {
           />
         </section>
 
+          </>
+        )}
+
+        {view === "access" && (
         <section
           aria-label="Access requests"
           className="mt-8 overflow-hidden rounded-2xl border border-slate-200 bg-white shadow-sm"
@@ -586,7 +545,11 @@ export default function NestLeadDashboardPage() {
           )}
         </section>
 
-        <section className="mt-9">
+        )}
+
+        {view === "inventory" && (
+        <>
+        <section className="mt-5">
           <div className="mb-4 flex flex-col justify-between gap-2 sm:flex-row sm:items-end">
             <div>
               <p className="text-xs font-bold uppercase tracking-[0.14em] text-violet-800">
@@ -683,7 +646,7 @@ export default function NestLeadDashboardPage() {
               </span>
             </div>
 
-            <div className="mt-5 grid gap-3 rounded-2xl border border-violet-100 bg-white p-4 shadow-sm md:grid-cols-[minmax(220px,1fr)_200px_220px]">
+            <div className="mt-5 grid gap-3 rounded-2xl border border-violet-100 bg-white p-4 shadow-sm lg:grid-cols-[minmax(0,1fr)_minmax(130px,.65fr)_minmax(140px,.7fr)]">
               <label className="flex h-11 items-center gap-2 rounded-xl border border-slate-300 bg-white px-3 text-slate-500 shadow-sm transition focus-within:border-violet-500 focus-within:ring-4 focus-within:ring-violet-100">
                 <span aria-hidden="true" className="text-lg text-violet-800">
                   ⌕
@@ -887,11 +850,10 @@ export default function NestLeadDashboardPage() {
           </div>
         </section>
 
-        <p className="mt-5 text-xs text-slate-500">
-          Nest assignments, catalog, and stock values are loaded from Supabase.
-        </p>
+        </>
+        )}
       </div>
-    </main>
+    </div>
   );
 }
 
