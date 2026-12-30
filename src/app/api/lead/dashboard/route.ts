@@ -1,7 +1,8 @@
 import { NextResponse } from "next/server";
-import { canManageAccessRequest, isOwnAccessRequest } from "@/lib/auth/access-request-review";
-import { countPendingFuelApprovals } from "@/lib/lead/fuel-review";
-import type { LeadInventoryItem, LeadInventoryMovement } from "@/lib/lead/inventory";
+import { canManageAccessRequest, isOwnAccessRequest, isRequestTeam } from "@/lib/auth/access-request-review";
+import { briefApprovalLimit, type LeadBriefApproval } from "@/lib/lead/brief";
+import { readPendingFuelWork } from "@/lib/lead/fuel-review";
+import { leadTeamLabels, type LeadInventoryItem, type LeadInventoryMovement } from "@/lib/lead/inventory";
 import { createClient } from "@/lib/supabase/server";
 import {
   getUserContext,
@@ -237,7 +238,8 @@ async function readPendingAccessRequests(supabase: Supabase, user: AppUser, nest
     .eq("status", "pending")
     .eq("requested_role", "quartermaster")
     .eq("requested_nest_id", nestId)
-    .order("created_at", { ascending: true });
+    .order("created_at", { ascending: true, nullsFirst: false })
+    .order("request_id");
 
   if (requestError) throw new Error(requestError.message);
   const reviewableRequests = await Promise.all((requestRows ?? []).map(async (row) => {
@@ -333,18 +335,34 @@ export async function GET(request: Request) {
     }
 
     if (params.get("pendingCounts") === "1") {
+      const includeDetails = params.get("brief") === "1";
       const [access, fuel] = await Promise.allSettled([
         readPendingAccessRequests(supabase, user, selectedNest.nest_id),
-        countPendingFuelApprovals(user, String(selectedNest.nest_id)),
+        readPendingFuelWork(user, String(selectedNest.nest_id), includeDetails),
       ]);
 
       if (access.status === "rejected") console.error("Pending access count failed:", access.reason);
       if (fuel.status === "rejected") console.error("Pending fuel count failed:", fuel.reason);
 
+      const accessRows = access.status === "fulfilled" ? access.value : null;
+      const fuelWork = fuel.status === "fulfilled" ? fuel.value : null;
+      const accessEntries: LeadBriefApproval[] = includeDetails
+        ? (accessRows ?? []).slice(0, briefApprovalLimit).map((row) => ({
+            id: row.request_id,
+            type: "access",
+            title: isRequestTeam(row.requested_team)
+              ? `${leadTeamLabels[row.requested_team]} Quartermaster access`
+              : "Quartermaster access",
+            detail: row.requester_name?.trim() || "Access request",
+            submittedAt: row.created_at,
+          }))
+        : [];
+
       return NextResponse.json(
         {
-          access: access.status === "fulfilled" ? access.value.length : null,
-          fuel: fuel.status === "fulfilled" ? fuel.value : null,
+          access: accessRows?.length ?? null,
+          fuel: fuelWork?.count ?? null,
+          ...(includeDetails ? { approvals: [...accessEntries, ...(fuelWork?.entries ?? [])] } : {}),
         },
         { headers: { "Cache-Control": "private, no-store" } },
       );

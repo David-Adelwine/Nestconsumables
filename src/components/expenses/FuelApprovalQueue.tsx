@@ -160,14 +160,21 @@ function ReviewDetails({
   );
 }
 
-export function FuelApprovalQueue({ nestId, onReviewed }: { nestId: string; onReviewed?: () => void }) {
+export function FuelApprovalQueue({
+  nestId, requestId = "", onReviewed,
+}: {
+  nestId: string;
+  requestId?: string;
+  onReviewed?: () => void;
+}) {
   const [queue, setQueue] = useState<Queue | null>(null);
   const [loadError, setLoadError] = useState("");
   const [reviewError, setReviewError] = useState("");
   const [message, setMessage] = useState("");
   const [reviewing, setReviewing] = useState("");
   const [revision, setRevision] = useState(0);
-  const [selectedId, setSelectedId] = useState("");
+  const [selection, setSelection] = useState({ requestId, expenseId: requestId });
+  const selectedId = selection.requestId === requestId ? selection.expenseId : requestId;
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState("all");
   const [notes, setNotes] = useState<Record<string, string>>({});
@@ -236,7 +243,9 @@ export function FuelApprovalQueue({ nestId, onReviewed }: { nestId: string; onRe
     (filter === "all" || (filter === "evidence" && needsEvidenceReview(entry)) || (filter === "own" && entry.ownSubmission)) &&
     [entry.receiptNumber, entry.vendor, entry.description, entry.asset, entry.expenseDate].some((value) => value?.toLowerCase().includes(query)),
   );
-  const current = filtered.find((entry) => entry.expenseId === selectedId) ?? filtered[0];
+  const linkedRequestMissing = !!requestId && selectedId === requestId && !!queue && !entries.some((entry) => entry.expenseId === requestId);
+  const current = filtered.find((entry) => entry.expenseId === selectedId) ??
+    (linkedRequestMissing ? undefined : filtered[0]);
   const metrics = [
     { label: "Awaiting review", value: entries.length, tone: "bg-violet-100 text-violet-900", icon: "clock" },
     { label: "Check evidence", value: entries.filter(needsEvidenceReview).length, tone: "bg-amber-100 text-amber-950", icon: "flag" },
@@ -245,6 +254,11 @@ export function FuelApprovalQueue({ nestId, onReviewed }: { nestId: string; onRe
 
   return (
     <section aria-label="Fuel review workspace" className={styles.workspace}>
+      {linkedRequestMissing && (
+        <p role="status" className="rounded-xl border border-violet-100 bg-white px-4 py-3 text-sm text-slate-700">
+          This fuel expense is no longer available for review.
+        </p>
+      )}
       {message && <p role="status" className="mb-3 rounded-lg bg-emerald-50 p-3 text-sm font-semibold text-emerald-900">{message}</p>}
       {(loadError || reviewError) && <p role="alert" className="mb-3 rounded-lg bg-red-50 p-3 text-sm font-semibold text-red-800">{loadError || reviewError}</p>}
       <div className="mb-4 grid grid-cols-1 gap-2 min-[440px]:grid-cols-3 sm:gap-3" aria-label="Queue summary">
@@ -283,7 +297,7 @@ export function FuelApprovalQueue({ nestId, onReviewed }: { nestId: string; onRe
               {filtered.map((entry) => (
                 <li key={entry.expenseId}>
                   <button type="button" aria-pressed={entry.expenseId === current?.expenseId} onClick={() => {
-                    setSelectedId(entry.expenseId);
+                    setSelection({ requestId, expenseId: entry.expenseId });
                     setReviewError("");
                   }} className={`grid w-full min-w-0 gap-1 rounded-lg border px-2.5 py-2.5 text-left focus-visible:outline-2 focus-visible:outline-violet-600 ${entry.expenseId === current?.expenseId ? "border-violet-300 bg-violet-50 shadow-[inset_3px_0_#784dbd]" : "border-transparent hover:border-violet-100 hover:bg-violet-50/50"}`}>
                     <span className="flex flex-wrap items-center justify-between gap-1">

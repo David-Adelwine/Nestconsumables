@@ -143,7 +143,7 @@ function LeadWorkspaceLinks({
   const activeClass = "bg-white/15 text-white ring-1 ring-inset ring-white/20";
   const idleClass = "text-violet-100 hover:bg-white/10 hover:text-white";
   const links = [
-    { label: leadDashboardViews.overview.label, href: "/lead/dashboard?view=overview", icon: "dashboard", active: view === "overview" },
+    { label: leadDashboardViews.brief.label, href: "/lead/dashboard?view=brief", icon: "dashboard", active: view === "brief" },
     { label: leadDashboardViews.fuel.label, href: "/lead/dashboard?view=fuel", icon: "expenses", active: view === "fuel", pending: pendingWork?.fuel },
     { label: leadDashboardViews.inventory.label, href: "/lead/dashboard?view=inventory", icon: "quartermaster", active: view === "inventory" },
     { label: leadDashboardViews.access.label, href: "/lead/dashboard?view=access", icon: "lead", active: view === "access", pending: pendingWork?.access },

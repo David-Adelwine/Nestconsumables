@@ -3,7 +3,7 @@
 import { FuelApprovalQueue } from "@/components/expenses/FuelApprovalQueue";
 import { useRefreshLeadPendingWork } from "@/components/layout/LeadPendingWork";
 import { LeadInventory } from "@/components/lead/LeadInventory";
-import Link from "next/link";
+import { NestBrief } from "@/components/lead/NestBrief";
 import { Suspense, useEffect, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { getLeadDashboardView, leadDashboardViews } from "@/lib/lead/dashboard-views";
@@ -81,9 +81,13 @@ export default function NestLeadDashboardPage() {
 }
 
 function NestLeadDashboard() {
-  const view = getLeadDashboardView(useSearchParams()?.get("view"));
+  const searchParams = useSearchParams();
+  const view = getLeadDashboardView(searchParams?.get("view"));
+  const showBrief = view === "brief";
+  const linkedNestId = searchParams?.get("nestId") ?? "";
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
-  const [selectedNestId, setSelectedNestId] = useState("");
+  const [selectedNestId, setSelectedNestId] = useState(linkedNestId);
+  const linkedRequestId = linkedNestId === selectedNestId ? searchParams?.get("requestId") ?? "" : "";
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [reviewError, setReviewError] = useState("");
@@ -94,7 +98,7 @@ function NestLeadDashboard() {
   const [pendingRevision, setPendingRevision] = useState(0);
   const [dashboardCheckedAt, setDashboardCheckedAt] = useState<string | null>(null);
 
-  useRefreshLeadPendingWork(selectedNestId, pendingRevision);
+  useRefreshLeadPendingWork(selectedNestId, pendingRevision, showBrief);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -147,7 +151,7 @@ function NestLeadDashboard() {
     void loadDashboard();
 
     return () => controller.abort();
-  }, [selectedNestId, refreshKey]);
+  }, [selectedNestId, refreshKey, showBrief]);
 
   async function handleReview(
     requestId: string,
@@ -206,18 +210,14 @@ function NestLeadDashboard() {
   const allowedTeams = dashboard?.allowedTeams ?? [];
   const assignedNest = dashboard?.assignedNest;
   const availableNests = dashboard?.availableNests ?? [];
-  const pendingAccessRequests = dashboard?.pendingAccessRequests ?? [];
-  const showInventory = view === "inventory" && assignedNest?.id === selectedNestId;
+  const currentDashboard = assignedNest?.id === selectedNestId ? dashboard : null;
+  const pendingAccessRequests = currentDashboard?.pendingAccessRequests ?? [];
+  const showInventory = view === "inventory" && !!currentDashboard;
+  const hasLinkedAccessRequest = view === "access" && pendingAccessRequests.some((request) => request.id === linkedRequestId);
 
-
-  const trackedCount = items.filter(
-    (item) => item.stockQuantity !== null,
-  ).length;
-
-  const assignedTeamLabel =
-    allowedTeams.length === 3
-      ? "Flight · Fulfilment · Facilities"
-      : allowedTeams.map((team) => leadTeamLabels[team]).join(" · ");
+  useEffect(() => {
+    if (hasLinkedAccessRequest) document.getElementById(`access-request-${linkedRequestId}`)?.focus();
+  }, [hasLinkedAccessRequest, linkedRequestId]);
 
   return (
     <div className="min-h-screen bg-[#f6f5f9] px-3 py-5 text-[#201a2d] sm:px-6 lg:px-7">
@@ -253,68 +253,32 @@ function NestLeadDashboard() {
         </header>
 
         {error && <p role="alert" className="mb-4 rounded-xl border border-red-200 bg-red-50 p-3 text-sm text-red-800">{error}</p>}
-        {loading && !showInventory && <p role="status" className="mb-4 text-sm text-slate-600">Loading assigned nest…</p>}
+        {loading && !showInventory && !showBrief && <p role="status" className="mb-4 text-sm text-slate-600">Loading assigned nest…</p>}
 
         {view === "fuel" && assignedNest && assignedNest.id === selectedNestId && (
           <FuelApprovalQueue
             key={assignedNest.id}
             nestId={assignedNest.id}
+            requestId={linkedRequestId}
             onReviewed={() => setPendingRevision((current) => current + 1)}
           />
         )}
 
-        {view === "overview" && (
-          <>
-            {assignedNest && (
-              <section className="mb-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-violet-100 bg-white p-4 shadow-sm">
-                <div>
-                  <h2 className="font-bold text-slate-950">{assignedNest.code} · {assignedNest.name}</h2>
-                  <p className="mt-1 text-sm text-slate-600">{[assignedNest.countryName, assignedTeamLabel].filter(Boolean).join(" · ")}</p>
-                </div>
-                <Link href="/lead/dashboard?view=fuel" className="rounded-lg bg-violet-800 px-3 py-2 text-sm font-semibold text-white hover:bg-violet-900">Open fuel approvals</Link>
-              </section>
-            )}
-            <section aria-label="Nest work" className="mb-4 grid gap-3 sm:grid-cols-2">
-              <Link href="/lead/dashboard?view=inventory" className="rounded-xl border border-violet-100 bg-white p-4 shadow-sm hover:border-violet-300">
-                <span className="block font-bold text-violet-950">Team inventory</span>
-                <span className="text-sm text-slate-600">{trackedCount} catalog items with stock records</span>
-              </Link>
-              <Link href="/lead/dashboard?view=access" className="rounded-xl border border-violet-100 bg-white p-4 shadow-sm hover:border-violet-300">
-                <span className="block font-bold text-violet-950">Access requests</span>
-                <span className="text-sm text-slate-600">{pendingAccessRequests.length} pending Quartermaster requests</span>
-              </Link>
-            </section>
-
-        <section
-          aria-label="Nest inventory summary"
-          className="mt-5 grid gap-4 sm:grid-cols-3"
-        >
-          <SummaryCard
-            label="Catalog items"
-            value={loading ? "…" : items.length}
-            detail="Active items available to your team access"
-            icon="▤"
-            iconClass="bg-violet-100 text-violet-900"
+        {showBrief && (
+          <NestBrief
+            key={selectedNestId}
+            nestId={selectedNestId}
+            teams={currentDashboard?.allowedTeams ?? []}
+            items={currentDashboard?.items ?? null}
+            stockLoading={loading}
+            checkedAt={currentDashboard ? dashboardCheckedAt : null}
+            onRefresh={() => {
+              if (loading) return;
+              setLoading(true);
+              setRefreshKey((current) => current + 1);
+              setPendingRevision((current) => current + 1);
+            }}
           />
-
-          <SummaryCard
-            label="Items tracked here"
-            value={loading ? "…" : trackedCount}
-            detail={`Items with a stock record at ${assignedNest?.code ?? "this nest"}`}
-            icon="✓"
-            iconClass="bg-indigo-100 text-indigo-900"
-          />
-
-          <SummaryCard
-            label="Items not tracked here"
-            value={loading ? "…" : items.length - trackedCount}
-            detail="Each nest can track the items it needs"
-            icon="—"
-            iconClass="bg-amber-100 text-amber-900"
-          />
-        </section>
-
-          </>
         )}
 
         {view === "access" && (
@@ -368,7 +332,11 @@ function NestLeadDashboard() {
             </p>
           )}
 
-          {loading && !dashboard ? (
+          {linkedRequestId && currentDashboard && !loading && !error && !hasLinkedAccessRequest && (
+            <p role="status" className="border-b border-violet-100 px-5 py-3 text-sm text-slate-700">This access request is no longer available for review.</p>
+          )}
+
+          {loading && !currentDashboard ? (
             <div className="px-5 py-10 text-center text-sm text-slate-500">
               Loading access requests…
             </div>
@@ -391,7 +359,12 @@ function NestLeadDashboard() {
                   reviewingRequestId === accessRequest.id;
 
                 return (
-                  <li key={accessRequest.id} className="p-5 sm:p-6">
+                  <li
+                    key={accessRequest.id}
+                    id={`access-request-${accessRequest.id}`}
+                    tabIndex={linkedRequestId === accessRequest.id ? -1 : undefined}
+                    className={`p-5 sm:p-6 ${linkedRequestId === accessRequest.id ? "scroll-mt-3 bg-violet-50/70" : ""}`}
+                  >
                     <div className="flex flex-col gap-5 lg:flex-row lg:items-start lg:justify-between">
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-2">
@@ -485,37 +458,5 @@ function NestLeadDashboard() {
         )}
       </div>
     </div>
-  );
-}
-
-function SummaryCard({
-  label,
-  value,
-  detail,
-  icon,
-  iconClass,
-}: {
-  label: string;
-  value: string | number;
-  detail: string;
-  icon: string;
-  iconClass: string;
-}) {
-  return (
-    <article className="flex min-h-28 items-center gap-3 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm transition hover:-translate-y-0.5 hover:border-violet-200 hover:shadow-md">
-      <span
-        className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-lg font-bold ${iconClass}`}
-      >
-        {icon}
-      </span>
-
-      <div className="min-w-0">
-        <p className="text-xs font-medium text-slate-600">{label}</p>
-        <p className="mt-1 text-2xl font-bold tracking-tight text-slate-950">
-          {value}
-        </p>
-        <p className="mt-1 truncate text-xs text-slate-500">{detail}</p>
-      </div>
-    </article>
   );
 }
